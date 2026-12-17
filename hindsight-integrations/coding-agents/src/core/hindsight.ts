@@ -819,9 +819,9 @@ export class HindsightClient {
    */
   async documentTags(documentId: string, scopeTag: string): Promise<string[] | undefined> {
     const limit = 100;
-    const filter = `tags=${encodeURIComponent(scopeTag)}&tags_match=all_strict`;
+    const tag = encodeURIComponent(scopeTag);
     for (let offset = 0; ; offset += limit) {
-      const q = `?${filter}&limit=${limit}&offset=${offset}`;
+      const q = `?tags=${tag}&tags_match=all_strict&limit=${limit}&offset=${offset}`;
       const r = await this.req("GET", this.bankUrl(`/documents${q}`));
       const j = (await r.json()) as { items?: { id?: string; tags?: string[] }[]; total?: number };
       const items = j.items ?? [];
