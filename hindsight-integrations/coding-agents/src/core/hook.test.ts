@@ -8,7 +8,7 @@ import { diagFilePath, readHookEvent } from "./diag";
 import { journalPath, readJournalTranscript } from "./turn-journal";
 import { ReflectError } from "./hindsight";
 import { buildReflectQuery } from "./inject";
-import { sessionCacheFile } from "./session-cache";
+import { sessionCacheFile, writeSessionCache } from "./session-cache";
 import { HOOK_HARNESSES } from "../harness/hook-lifecycle";
 
 let root: string;
@@ -1081,8 +1081,11 @@ describe("runHook turn-1 tool guide (#7222)", () => {
   });
 
   /** Turn 1 of a fresh session through the host's real prompt spec; returns the injected context. */
-  async function firstTurn(harness: "claude-code" | "grok-build") {
+  async function firstTurn(harness: "claude-code" | "grok-build", preambleDelivered = true) {
     rmSync(sessionCacheFile(harness, SESSION), { force: true });
+    // What runSessionStartHook records once it has handed the host the preamble.
+    if (preambleDelivered)
+      writeSessionCache(sessionCacheFile(harness, SESSION), { preambleDelivered });
     vi.mocked(readHookEvent).mockReturnValue({ prompt: "why does upload retry fail?" });
     // Grok's spec stashes the context for its tool hook; emit it directly to read it here.
     const spec = { ...HOOK_HARNESSES[harness].prompt, accept: undefined, toolHook: undefined };
@@ -1108,6 +1111,13 @@ describe("runHook turn-1 tool guide (#7222)", () => {
     expect(context).toContain("RECALLED_MEMORY");
     expect(context).not.toContain("<hindsight_page_refresh>");
     expect(context).not.toContain("CREDITING IS NOT OPTIONAL");
+  });
+
+  it("Claude Code with no SessionStart behind the session (installed mid-session): turn 1 keeps the guide", async () => {
+    const context = await firstTurn("claude-code", false);
+    expect(context).toContain("RECALLED_MEMORY");
+    expect(context).toContain("<hindsight_page_refresh>");
+    expect(context).toContain("CREDITING IS NOT OPTIONAL");
   });
 
   it("Grok Build never shows SessionStart text to the model: turn 1 keeps the full guide", async () => {

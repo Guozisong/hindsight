@@ -84,12 +84,13 @@ export interface HookSpec {
   /** The host paints terminal color codes in `notice` (Claude Code does). Left unset, the notice
    *  is plain text: a host that does not paint them shows the raw codes as text (#6502). */
   color?: boolean;
-  /** The host hands the SessionStart hook's context to the model, and runs that hook again after a
-   *  compaction (the only other thing that resets the turn count). That context already carries the
-   *  full tool guide, so the turn-1 roster refresh would send it a second time (#7222) — and on
-   *  Claude Code push the turn-1 block past its inline limit, so the memories never reached the
-   *  model. Unset (Grok, Kimi, Antigravity, Cursor, unverified hosts): turn 1's refresh is the
-   *  model's only copy of the guide, so it stays. */
+  /** The host hands the SessionStart hook's context to the model, and nothing resets the turn count
+   *  without a fresh SessionStart (a host that reports a compaction re-runs it with `source:
+   *  "compact"`). That context already carries the full tool guide, so when this session's
+   *  SessionStart delivered it (SessionCache.preambleDelivered), the turn-1 roster refresh would
+   *  send it a second time (#7222) — and on Claude Code push the turn-1 block past its inline
+   *  limit, so the memories never reached the model. Unset (Grok, Kimi, Antigravity, Cursor): turn
+   *  1's refresh is the model's only copy of the guide, so it stays. */
   sessionStartReachesModel?: boolean;
   /** For a host that only hands a TOOL hook's context to the model (Grok Build, #5467): the
    *  turn's context is stashed for the session instead of emitted, and the next event this
@@ -583,7 +584,11 @@ export async function runHook(
     client,
     cacheFile,
     color: spec.color,
-    preambleOnFirstTurn: spec.sessionStartReachesModel,
+    // Only when THIS session's SessionStart did deliver it: a session that predates the install, or
+    // whose SessionStart was killed or failed, gets the guide from the turn-1 refresh as before.
+    preambleOnFirstTurn:
+      spec.sessionStartReachesModel === true &&
+      readSessionCache(cacheFile).preambleDelivered === true,
   });
   // Mid-session heal: a bank with ZERO pages means the engine never built it (e.g. the session
   // predates the install, so no SessionStart and the first-prompt net already passed). Fire the
