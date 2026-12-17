@@ -1729,10 +1729,15 @@ class Hindsight:
 
             temporal_window_obj = TemporalWindow.from_dict(temporal_window)
 
+        # Left out when unset: servers 0.8.4 to 1.0.0 declare prefer_observations as a plain bool and
+        # answer 422 to null, which is what the model serializes for an explicitly passed None.
+        optional: dict[str, Any] = {}
+        if prefer_observations is not None:
+            optional["prefer_observations"] = prefer_observations
+
         request_obj = recall_request.RecallRequest(
             query=query,
             types=types,
-            prefer_observations=prefer_observations,
             rerank=rerank_obj,
             budget=budget,
             max_tokens=max_tokens,
@@ -1744,6 +1749,7 @@ class Hindsight:
             tag_groups=tag_groups_objs,
             min_scores=min_scores_obj,
             temporal_window=temporal_window_obj,
+            **optional,
         )
 
         return await _retry_on_capacity(
