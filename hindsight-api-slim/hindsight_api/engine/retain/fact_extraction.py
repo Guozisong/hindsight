@@ -1342,10 +1342,10 @@ DO NOT extract:
 ❌ Process chatter: "let me check", "one moment", "I'll look into it"
 ❌ Repeated info: if already stated, don't extract again
 
-CONSOLIDATE related statements into ONE fact when possible. Keep a thread whole: a problem or plan, what was tried,
-what it produced, and how it was judged or turned out is ONE fact, in order, with the exact names and numbers. Never split a thread: an attempt without its
-result, or a verdict without what produced it, is useless later. A thread may take up to five sentences, as long
-as every sentence carries specific information.
+CONSOLIDATE related statements into ONE fact when possible. Keep a thread whole: a problem or plan, what was
+tried, what it produced, and how it was judged or turned out is ONE fact, in order, with the exact names and numbers.
+Never split a thread: an attempt without its result, or a verdict without what produced it, is useless later.
+A thread may take up to five sentences, as long as every sentence carries specific information.
 When the text gives the correct result for an attempt, put it in that same fact.
 Leave "why" as "N/A" unless the text itself says why; never write your own guess at a cause."""
 
@@ -3932,43 +3932,45 @@ def _extract_facts_chunks(
     return ExtractionResult(extracted_facts, chunks_metadata, TokenUsage())
 
 
+_ASK_ATTEMPTS = 5
+
+
 @dataclass
 class _Asker:
     """One LLM call with a typed reply for story chunking, and the tokens it spent."""
 
-    llm_config: Any
+    llm_config: "AnyLLMProvider"
     max_tokens: int
     usage: TokenUsage
 
+    async def _call(self, prompt: str, model: type[BaseModel], scope: str) -> Any:
+        r = await self.llm_config.call(
+            messages=[{"role": "user", "content": prompt}],
+            response_format=model,
+            scope=scope,
+            max_completion_tokens=self.max_tokens,
+        )
+        self.usage = self.usage + r.usage
+        return r.content if isinstance(r.content, model) else model.model_validate(r.content)
+
     async def __call__(self, prompt: str, model: type[BaseModel], scope: str) -> Any:
         # Smaller models sometimes answer `{}` instead of the schema (seen with gemma-4 on LoCoMo; the provider's
-        # reply check raises it as a ValidationError): ask again, and on the last attempt let the error fail the
-        # retain so the worker retries it (never drop a session).
-        for attempt in range(5):
+        # reply check raises it as a ValidationError): ask again, and let the last attempt's error fail the retain
+        # so the worker retries it (never drop a session).
+        for attempt in range(1, _ASK_ATTEMPTS):
             try:
-                r = await self.llm_config.call(
-                    messages=[{"role": "user", "content": prompt}],
-                    response_format=model,
-                    scope=scope,
-                    max_completion_tokens=self.max_tokens,
-                )
-                self.usage = self.usage + r.usage
-                return r.content if isinstance(r.content, model) else model.model_validate(r.content)
+                return await self._call(prompt, model, scope)
             except ValidationError as e:
-                logger.warning(
-                    "[STORY] %s attempt %d: reply did not match %s: %s", scope, attempt + 1, model.__name__, e
-                )
-                if attempt == 4:
-                    raise
-        raise AssertionError("unreachable")
+                logger.warning("[STORY] %s attempt %d: reply did not match %s: %s", scope, attempt, model.__name__, e)
+        return await self._call(prompt, model, scope)
 
 
 async def _extract_facts_story(
-    contents: list[RetainContent], llm_config, config, **extract_kwargs: Any
+    contents: list[RetainContent], llm_config: "AnyLLMProvider", config: "HindsightConfig", **extract_kwargs: Any
 ) -> ExtractionResult:
     """Story chunking, then the ordinary fact extraction: cut each conversation into whole stories
     (stories.piece_texts), then extract each piece as ONE chunk instead of retain_chunk_size slices. Other text passes
-    through as the chunks reader would read it. Facts and chunks are mapped back to the content item they came from."""
+    through as fixed chunking would extract it. Facts and chunks are mapped back to the content item they came from."""
     from . import stories
 
     ask = _Asker(llm_config, config.retain_max_completion_tokens, TokenUsage())
@@ -3978,7 +3980,7 @@ async def _extract_facts_story(
     for i, (content, texts) in enumerate(zip(contents, split)):
         if not stories.is_conversation(content.content):
             # Prose arrives already cut into retain_chunk_size chunks (the orchestrator keeps only conversations
-            # whole): extract it exactly as the chunks reader would, neighbour context included.
+            # whole): extract it exactly as fixed chunking would, neighbour context included.
             pieces.append(content)
             origin.append(i)
             continue

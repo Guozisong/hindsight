@@ -71,17 +71,19 @@ class MemoryDefenseAllBlockedError(Exception):
 
 
 # Story chunking reads a whole conversation at once and cuts it itself (see engine/retain/stories.py), so a
-# conversation is not chunked here; other text is: one chunk per document. ponytail: a document over this size is still cut, each part read alone.
-
+# conversation is stored as one chunk here; any other text is chunked as usual.
+# ponytail: a conversation over this size is still cut, each part split alone.
 _WHOLE_DOCUMENT_CHARS = 2_000_000
 
 
 def _chunk_size(config: Any, content: str) -> int:
-    return _WHOLE_DOCUMENT_CHARS if reads_whole_document(config, content) else config.retain_chunk_size
+    size = config.retain_chunk_size  # read first, so a wrong config object fails on the field it always needs
+    return _WHOLE_DOCUMENT_CHARS if reads_whole_document(config, content) else size
 
 
 def _structured_chunk_size(config: Any, content: str) -> int:
-    return _WHOLE_DOCUMENT_CHARS if reads_whole_document(config, content) else config.retain_structured_chunk_size
+    size = config.retain_structured_chunk_size
+    return _WHOLE_DOCUMENT_CHARS if reads_whole_document(config, content) else size
 
 
 async def _oracle_append_operation_metadata(
@@ -2333,7 +2335,7 @@ async def retain_batch(
     # handed the wrong config (StaticConfigProxy raises ConfigFieldAccessError,
     # an AttributeError subclass, for bank-configurable fields) — which re-chunks
     # at different boundaries and makes every stored chunk look changed. Fail loud.
-    # (per content: story chunking keeps a conversation whole, see _chunk_size)
+    # The chunk sizes are read per content (_chunk_size): story chunking keeps a conversation whole.
     # Same reasoning for the image cap: it moves chunk boundaries in exactly the
     # same way, so it must come from this resolved config too.
     max_attachments_per_chunk = config.retain_max_attachments_per_chunk

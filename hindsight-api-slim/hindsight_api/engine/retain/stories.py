@@ -1,9 +1,9 @@
 """`story` retain chunking (experimental): cut a conversation into whole stories before fact extraction.
 
-The `chunks` reader cuts a document every retain_chunk_size characters, wherever that lands, so a problem, what was
+`fixed` chunking cuts a document every retain_chunk_size characters, wherever that lands, so a problem, what was
 tried, its result and how it was judged often end up in different chunks and the extractor never sees the whole
-story. This reader reads a compact outline of the conversation (one line per turn), asks the retain LLM where each
-piece of work starts, and hands each piece whole to the ordinary fact extraction (any extraction mode).
+story. `story` chunking reads a compact outline of the conversation (one line per turn), asks the retain LLM where
+each piece of work starts, and hands each piece whole to the ordinary fact extraction (any extraction mode).
 
 What the code decides rather than the model: pieces cannot overlap or leave gaps (the split returns only start
 turns), a piece under 3 turns joins a neighbour (a verdict cut off from its task), and no piece exceeds
@@ -21,7 +21,7 @@ import re
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from pydantic import BaseModel, Field
 
@@ -32,6 +32,14 @@ MIN_PIECE_TURNS = 3
 
 M = TypeVar("M", bound=BaseModel)
 AskFn = Callable[[str, type[M], str], Awaitable[M]]
+
+
+class _TurnLine(BaseModel):
+    """One turn as the transcript carries it. Content may be any JSON (a list of parts); it is read as text."""
+
+    content: Any
+    role: Any = "unknown"
+    timestamp: Any = None
 
 
 @dataclass
@@ -70,10 +78,7 @@ def is_conversation(content: str) -> bool:
 def parse_turns(lines: list[str]) -> list[Turn]:
     """Turns from turn_lines(), minus lines repeated across many turns after their first appearance, runs of
     spaces collapsed (padded result tables)."""
-    raw = [
-        Turn(str(o.get("role", "unknown")), str(o["content"]), str(o.get("timestamp") or ""))
-        for o in map(json.loads, lines)
-    ]
+    raw = [Turn(str(t.role), str(t.content), str(t.timestamp or "")) for t in map(_TurnLine.model_validate_json, lines)]
     seen_in = Counter(ln for t in raw for ln in set(t.text.splitlines()) if ln.strip())
     shown: set[str] = set()
     turns = []
@@ -139,10 +144,12 @@ OUTLINE ({n} turns):
 {outline}"""
 
 
-def reads_whole_document(config: object, content: str) -> bool:
+def reads_whole_document(config: Any, content: str) -> bool:
     """Whether retain must hand extraction this whole document rather than retain_chunk_size chunks: story chunking
-    cuts a conversation itself. Any other text is chunked as usual (cutting prose by topic is not done yet)."""
-    return getattr(config, "retain_chunking", None) == "story" and is_conversation(content)
+    cuts a conversation itself. Any other text is chunked as usual (cutting prose by topic is not done yet).
+    Plain attribute access, like the chunk sizes it overrides: it moves chunk boundaries, so it must come from the
+    resolved bank config, and a getattr default would silently fall back to fixed chunking on the wrong one."""
+    return config.retain_chunking == "story" and is_conversation(content)
 
 
 async def split_pieces(turns: list[Turn], ask: AskFn) -> list[list[int]]:
