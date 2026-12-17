@@ -347,6 +347,17 @@ describe("syncSession", () => {
     expect(appends[1]).toMatchObject({ messages: [], turn_end: true });
   });
 
+  it("strips a host wrapper from the prompt hook's prompt, and still skips its transcript copy (#7262)", async () => {
+    const s = session();
+    const { client, appends } = server();
+    const text = "<side-sessions-event>Side session done.</side-sessions-event>\nFix it.";
+    await syncSession({ ...base(s, client), prompt: { text } });
+    appendFileSync(s.transcript, prompt("u1", `${text}\n`));
+    await syncSession({ ...base(s, client), turnEnd: true });
+    expect(appends[0].messages.map((m) => [m.role, m.content])).toEqual([["user", "\nFix it."]]);
+    expect(appends[1]).toMatchObject({ messages: [], turn_end: true });
+  });
+
   it("marks a server without sessions, and stops asking it", async () => {
     const s = session();
     const { client } = server([{ supported: false }]);
