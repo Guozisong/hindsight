@@ -1,4 +1,6 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -74,6 +76,36 @@ describe("detectLlm", () => {
   it("ignores a blank key", () => {
     const llm = detectLlm({ OPENAI_API_KEY: "   " } as NodeJS.ProcessEnv);
     expect(llm?.provider).not.toBe("openai");
+  });
+
+  // #7547: the Claude Code CLI probe shelled out to `which`, which Windows does not have, so a
+  // Windows box with only `claude.cmd` (the npm shim) on PATH never got an LLM.
+  it("finds the Claude Code CLI on Windows through PATHEXT, without `which`", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-detect-llm-"));
+    writeFileSync(join(dir, "claude.cmd"), "@echo off\r\n");
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "win32" });
+    // As on Windows: there is no `which` to run.
+    vi.mocked(execFileSync).mockImplementation(() => {
+      throw Object.assign(new Error("spawnSync which ENOENT"), { code: "ENOENT" });
+    });
+    try {
+      const llm = detectLlm({ PATH: dir, PATHEXT: ".COM;.EXE;.BAT;.CMD" } as NodeJS.ProcessEnv);
+      expect(llm?.provider).toBe("claude-code");
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      vi.mocked(execFileSync).mockImplementation(() => "");
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("finds no LLM when there is no key and no Claude Code CLI on PATH", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-detect-llm-"));
+    try {
+      expect(detectLlm({ PATH: dir } as NodeJS.ProcessEnv)).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
