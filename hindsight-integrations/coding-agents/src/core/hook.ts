@@ -84,6 +84,13 @@ export interface HookSpec {
   /** The host paints terminal color codes in `notice` (Claude Code does). Left unset, the notice
    *  is plain text: a host that does not paint them shows the raw codes as text (#6502). */
   color?: boolean;
+  /** The host hands the SessionStart hook's context to the model, and runs that hook again after a
+   *  compaction (the only other thing that resets the turn count). That context already carries the
+   *  full tool guide, so the turn-1 roster refresh would send it a second time (#7222) — and on
+   *  Claude Code push the turn-1 block past its inline limit, so the memories never reached the
+   *  model. Unset (Grok, Kimi, Antigravity, Cursor, unverified hosts): turn 1's refresh is the
+   *  model's only copy of the guide, so it stays. */
+  sessionStartReachesModel?: boolean;
   /** For a host that only hands a TOOL hook's context to the model (Grok Build, #5467): the
    *  turn's context is stashed for the session instead of emitted, and the next event this
    *  accepts (a tool hook routed to the same entry) delivers it once through `emit`. */
@@ -243,10 +250,11 @@ export async function buildHookOutput(args: {
   cfg: Config;
   client: HookClient;
   cacheFile: string;
-  /** The caller injects the full page preamble on turn 1 (plugin hosts), which already carries
-   *  the roster and tool guide, so the turn-1 roster refresh would repeat it (#5977). Hook
-   *  harnesses leave it off: some (Grok) never hand the SessionStart text to the model, so the
-   *  turn-1 refresh is their only copy of the guide. */
+  /** The model already got the full page preamble before turn 1 — the plugin hosts inject it on
+   *  turn 1, hook hosts with HookSpec.sessionStartReachesModel at SessionStart — and it carries the
+   *  roster and tool guide, so the turn-1 roster refresh would repeat it (#5977, #7222). Left off
+   *  for hosts that never hand the SessionStart text to the model (Grok): there the turn-1 refresh
+   *  is their only copy of the guide. */
   preambleOnFirstTurn?: boolean;
   /** Paint the brand word in the notice — HookSpec.color. */
   color?: boolean;
@@ -430,8 +438,8 @@ export async function buildHookOutput(args: {
   // every turn (even a plain "yes") read as phantom research. The roster below keeps the tool
   // and the page names in front of the agent.
   if (!live && cadence > 0 && turns % cadence === 0 && !(turns === 1 && args.preambleOnFirstTurn)) {
-    // The full guide goes out once per session: in the turn-1 preamble on plugin hosts, else in the
-    // FIRST refresh — hook hosts' copy, since some never show SessionStart text to the model. Later
+    // The full guide goes out once per session: in the preamble the model got before turn 1 (plugin
+    // hosts, and hook hosts whose SessionStart text reaches it), else in the FIRST refresh. Later
     // refreshes are one line: re-sending ~5 KB the model already has was 90% of each block (#6597).
     const short = args.preambleOnFirstTurn === true || turns > cadence;
     blocks.push(buildRosterRefresh(pages, { ...toolGuideOpts(cfg), short }));
@@ -575,6 +583,7 @@ export async function runHook(
     client,
     cacheFile,
     color: spec.color,
+    preambleOnFirstTurn: spec.sessionStartReachesModel,
   });
   // Mid-session heal: a bank with ZERO pages means the engine never built it (e.g. the session
   // predates the install, so no SessionStart and the first-prompt net already passed). Fire the
