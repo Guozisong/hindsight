@@ -173,6 +173,9 @@ function readNew(
   }
   // A fork's or a continuation's copied history is already in its parent's session: skip it, by the
   // same rule as the Stop hook's write-back (#7605). It sits at the top of the file, so in the first read.
+  // The session's own id is the hook's, not the file's last one as in the write-back: a first read
+  // may hold only a continuation's copied lines, all under the old id. Claude Code names its
+  // transcript lines with the same session_id it hands the hook (checked on 2.1.351, forks included).
   const own = new Set(
     ownSessionLines(
       lines.map((l) => l.line),

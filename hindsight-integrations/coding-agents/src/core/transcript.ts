@@ -45,7 +45,6 @@ interface TranscriptLine {
   timestamp?: string;
   sessionId?: string;
   requestSessionId?: string;
-  forkedFrom?: { sessionId?: string };
   attachment?: {
     type?: string;
     prompt?: unknown;

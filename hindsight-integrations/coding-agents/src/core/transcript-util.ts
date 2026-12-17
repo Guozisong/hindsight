@@ -36,12 +36,13 @@ export function stripInjectedMemory(s: string): string {
  *   with the parent's id as `requestSessionId` (#6642); `forkSession` stamps every copied line with
  *   `forkedFrom.sessionId`, and older SDKs wrote only that (#7605). Not every copied line is stamped
  *   (a `/fork` copy's user lines are not), so everything up to the LAST line naming another session
- *   is inherited.
+ *   is inherited. Known gap: unstamped lines a `/fork` copy ends with (a prompt the parent never
+ *   answered) still read as the fork's own; `forkSession` copies have no such gap.
  * - A session Claude Code continues under a new id starts with a copy of the old file, its lines
  *   keeping the OLD sessionId (#6960): a line whose sessionId is not `own` was copied in.
  *
- * `own` is the session being read: the file's last sessionId when not given. Other harnesses' lines
- * carry none of these fields and pass through unchanged.
+ * `own` is the session being read: the file's last sessionId when not given (the write-back reads
+ * the whole file). Other harnesses' lines carry none of these fields and pass through unchanged.
  */
 export function ownSessionLines<
   T extends { sessionId?: unknown; requestSessionId?: unknown; forkedFrom?: unknown },
