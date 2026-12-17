@@ -6,6 +6,7 @@ Uses the LLMConfig wrapper for all LLM calls.
 """
 
 import asyncio
+import dataclasses
 import json
 import logging
 import re
@@ -14,7 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model, field_validator
 
 from ..llm_interface import (
     PromptCachePrefix,
@@ -1341,7 +1342,12 @@ DO NOT extract:
 ❌ Process chatter: "let me check", "one moment", "I'll look into it"
 ❌ Repeated info: if already stated, don't extract again
 
-CONSOLIDATE related statements into ONE fact when possible."""
+CONSOLIDATE related statements into ONE fact when possible. Keep a thread whole: a problem or plan, what was tried,
+what it produced, and how it was judged or turned out is ONE fact, in order, with the exact names and numbers. Never split a thread: an attempt without its
+result, or a verdict without what produced it, is useless later. A thread may take up to five sentences, as long
+as every sentence carries specific information.
+When the text gives the correct result for an attempt, put it in that same fact.
+Leave "why" as "N/A" unless the text itself says why; never write your own guess at a cause."""
 
 # Concise mode examples
 _CONCISE_EXAMPLES = """
@@ -3926,6 +3932,93 @@ def _extract_facts_chunks(
     return ExtractionResult(extracted_facts, chunks_metadata, TokenUsage())
 
 
+@dataclass
+class _Asker:
+    """One LLM call with a typed reply for story chunking, and the tokens it spent."""
+
+    llm_config: Any
+    max_tokens: int
+    usage: TokenUsage
+
+    async def __call__(self, prompt: str, model: type[BaseModel], scope: str) -> Any:
+        # Smaller models sometimes answer `{}` instead of the schema (seen with gemma-4 on LoCoMo; the provider's
+        # reply check raises it as a ValidationError): ask again, and on the last attempt let the error fail the
+        # retain so the worker retries it (never drop a session).
+        for attempt in range(5):
+            try:
+                r = await self.llm_config.call(
+                    messages=[{"role": "user", "content": prompt}],
+                    response_format=model,
+                    scope=scope,
+                    max_completion_tokens=self.max_tokens,
+                )
+                self.usage = self.usage + r.usage
+                return r.content if isinstance(r.content, model) else model.model_validate(r.content)
+            except ValidationError as e:
+                logger.warning(
+                    "[STORY] %s attempt %d: reply did not match %s: %s", scope, attempt + 1, model.__name__, e
+                )
+                if attempt == 4:
+                    raise
+        raise AssertionError("unreachable")
+
+
+async def _extract_facts_story(
+    contents: list[RetainContent], llm_config, config, **extract_kwargs: Any
+) -> ExtractionResult:
+    """Story chunking, then the ordinary fact extraction: cut each conversation into whole stories
+    (stories.piece_texts), then extract each piece as ONE chunk instead of retain_chunk_size slices. Other text passes
+    through as the chunks reader would read it. Facts and chunks are mapped back to the content item they came from."""
+    from . import stories
+
+    ask = _Asker(llm_config, config.retain_max_completion_tokens, TokenUsage())
+    split = await asyncio.gather(*(stories.piece_texts(c.content, ask) for c in contents))
+    pieces: list[RetainContent] = []
+    origin: list[int] = []
+    for i, (content, texts) in enumerate(zip(contents, split)):
+        if not stories.is_conversation(content.content):
+            # Prose arrives already cut into retain_chunk_size chunks (the orchestrator keeps only conversations
+            # whole): extract it exactly as the chunks reader would, neighbour context included.
+            pieces.append(content)
+            origin.append(i)
+            continue
+        for text in texts:
+            pieces.append(
+                dataclasses.replace(
+                    content,
+                    content=text,
+                    context_before="",
+                    context_after="",
+                    document_chunk_index=None,
+                    document_chunk_count=None,
+                )
+            )
+            origin.append(i)
+    # The pieces are already cut: extract each whole.
+    whole = dataclasses.replace(
+        config,
+        retain_chunking="fixed",
+        retain_chunk_size=stories.PIECE_CHAR_CAP,
+        retain_structured_chunk_size=stories.PIECE_CHAR_CAP,
+    )
+    result = await extract_facts_from_contents(pieces, llm_config, whole, **extract_kwargs)
+    # The orchestrator stored each content item as ONE chunk (it does not chunk a conversation in this mode), so every
+    # fact points at its item's single chunk; one chunk per piece collided on the chunk key.
+    for fact in result.facts:
+        fact.content_index = origin[fact.content_index]
+        fact.chunk_index = fact.content_index
+    chunks = [
+        ChunkMetadata(
+            chunk_text=c.content,
+            fact_count=sum(1 for f in result.facts if f.content_index == i),
+            content_index=i,
+            chunk_index=i,
+        )
+        for i, c in enumerate(contents)
+    ]
+    return ExtractionResult(result.facts, chunks, result.usage + ask.usage)
+
+
 async def extract_facts_from_contents(
     contents: list[RetainContent],
     llm_config,
@@ -3967,6 +4060,17 @@ async def extract_facts_from_contents(
     # Must come before the batch-API check so no LLM queue/locks are acquired
     if config.retain_extraction_mode == "chunks":
         return _extract_facts_chunks(contents, config)
+    if config.retain_chunking == "story" and not config.retain_batch_enabled:
+        return await _extract_facts_story(
+            contents,
+            llm_config,
+            config,
+            pool=pool,
+            operation_id=operation_id,
+            schema=schema,
+            attachment_loader=attachment_loader,
+            vlm_config=vlm_config,
+        )
 
     # Route to batch API if enabled
     if config.retain_batch_enabled:

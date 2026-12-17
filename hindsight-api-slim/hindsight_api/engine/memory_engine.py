@@ -838,6 +838,7 @@ from .retain.embedding_processing import format_readable_date
 from .retain.embedding_utils import EmbeddingsUnavailableError
 from .retain.fact_storage import _normalize_scopes
 from .retain.fold import FoldMemberRef
+from .retain.stories import is_conversation
 from .retain.types import RetainBatchResult, RetainContentDict, merge_processed_content_tokens
 from .search.reranking import CrossEncoderReranker, apply_combined_scoring
 from .search.tag_resolution import MAX_VOCABULARY, TagResolutionError, needs_resolution, resolve_tag_groups
@@ -8034,6 +8035,15 @@ class MemoryEngine(MemoryEngineInterface):
             max_attachments_per_chunk=config.retain_max_attachments_per_chunk,
         )
 
+    async def _reads_a_whole_document(
+        self, bank_id: str, request_context: "RequestContext", strategy: str | None, contents: list[RetainContentDict]
+    ) -> bool:
+        """Whether the bank's story chunking keeps one of these items whole (a conversation), so the retain must not be
+        sliced. Cheap check first: the config is resolved only when an item is a conversation."""
+        if not any(is_conversation(c["content"]) for c in contents):
+            return False
+        return (await self._resolve_retain_config(bank_id, request_context, strategy)).retain_chunking == "story"
+
     async def _is_applied_append(self, contents: list[RetainContentDict]) -> bool:
         """Whether this is one queued append that an earlier run of its operation already stored.
 
@@ -8152,7 +8162,15 @@ class MemoryEngine(MemoryEngineInterface):
         # Postgres keeps splitting. Its writes really are per sub-batch, so the bound is real there.
         # Except for an append whose text is stored already: what is left to do is read from the
         # stored body, and slicing the item would put its text on that body again (#7444).
-        if retain_session is None and total_tokens > tokens_per_batch and not await self._is_applied_append(contents):
+        if (
+            retain_session is None
+            and total_tokens > tokens_per_batch
+            and not await self._is_applied_append(contents)
+            # Story chunking reads a whole conversation at once: slicing it here would hand it ~3k-char pieces,
+            # one after another (seen on a 900k-char CL-Bench session: 433 slices). Checked last, so the config
+            # is resolved only for a retain that would otherwise be split.
+            and not await self._reads_a_whole_document(bank_id, request_context, strategy, contents)
+        ):
             # Split into smaller batches based on token count
             logger.info(
                 f"Large batch detected ({total_tokens:,} tokens from {len(contents)} items). Splitting into sub-batches of ~{tokens_per_batch:,} tokens each..."

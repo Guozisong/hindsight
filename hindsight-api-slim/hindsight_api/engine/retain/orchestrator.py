@@ -70,6 +70,20 @@ class MemoryDefenseAllBlockedError(Exception):
         super().__init__(f"all {len(violations)} items blocked by Memory Defense policy")
 
 
+# Story chunking reads a whole conversation at once and cuts it itself (see engine/retain/stories.py), so a
+# conversation is not chunked here; other text is: one chunk per document. ponytail: a document over this size is still cut, each part read alone.
+
+_WHOLE_DOCUMENT_CHARS = 2_000_000
+
+
+def _chunk_size(config: Any, content: str) -> int:
+    return _WHOLE_DOCUMENT_CHARS if reads_whole_document(config, content) else config.retain_chunk_size
+
+
+def _structured_chunk_size(config: Any, content: str) -> int:
+    return _WHOLE_DOCUMENT_CHARS if reads_whole_document(config, content) else config.retain_structured_chunk_size
+
+
 async def _oracle_append_operation_metadata(
     conn: Any,
     table: str,
@@ -592,6 +606,7 @@ from . import timing as _timing
 from .embedding_coalescer import CoalescingEmbedder
 from .entity_labels import label_tag_keys
 from .memory_budget import PRODUCER_WAITING, RetainMemoryBudget, estimate_chunk_bytes
+from .stories import reads_whole_document
 from .types import (
     CausalRelation,
     ChunkMetadata,
@@ -2318,8 +2333,7 @@ async def retain_batch(
     # handed the wrong config (StaticConfigProxy raises ConfigFieldAccessError,
     # an AttributeError subclass, for bank-configurable fields) — which re-chunks
     # at different boundaries and makes every stored chunk look changed. Fail loud.
-    chunk_size = config.retain_chunk_size
-    structured_chunk_size = config.retain_structured_chunk_size
+    # (per content: story chunking keeps a conversation whole, see _chunk_size)
     # Same reasoning for the image cap: it moves chunk boundaries in exactly the
     # same way, so it must come from this resolved config too.
     max_attachments_per_chunk = config.retain_max_attachments_per_chunk
@@ -2331,8 +2345,8 @@ async def retain_batch(
         # chunker builds for the whole body (a 45 MB one cost ~130 MB live before #3756).
         for chunk in fact_extraction.iter_chunks(
             content.content,
-            chunk_size,
-            structured_chunk_size=structured_chunk_size,
+            _chunk_size(config, content.content),
+            structured_chunk_size=_structured_chunk_size(config, content.content),
             max_attachments_per_chunk=max_attachments_per_chunk,
         ):
             all_pre_chunks.append(chunk)
@@ -5314,13 +5328,11 @@ def _chunk_contents_for_delta(contents: list[RetainContent], config) -> dict[int
     result = {}
     global_chunk_idx = 0
     # Same resolved-config invariant as the streaming path — see the note there.
-    chunk_size = config.retain_chunk_size
-    structured_chunk_size = config.retain_structured_chunk_size
     for content in contents:
         chunks = fact_extraction.chunk_text(
             content.content,
-            chunk_size,
-            structured_chunk_size=structured_chunk_size,
+            _chunk_size(config, content.content),
+            structured_chunk_size=_structured_chunk_size(config, content.content),
             max_attachments_per_chunk=config.retain_max_attachments_per_chunk,
         )
         for chunk_text in chunks:

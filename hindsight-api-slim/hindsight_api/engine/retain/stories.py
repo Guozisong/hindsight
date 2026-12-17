@@ -1,0 +1,163 @@
+"""`story` retain chunking (experimental): cut a conversation into whole stories before fact extraction.
+
+The `chunks` reader cuts a document every retain_chunk_size characters, wherever that lands, so a problem, what was
+tried, its result and how it was judged often end up in different chunks and the extractor never sees the whole
+story. This reader reads a compact outline of the conversation (one line per turn), asks the retain LLM where each
+piece of work starts, and hands each piece whole to the ordinary fact extraction (any extraction mode).
+
+What the code decides rather than the model: pieces cannot overlap or leave gaps (the split returns only start
+turns), a piece under 3 turns joins a neighbour (a verdict cut off from its task), and no piece exceeds
+PIECE_CHAR_CAP.
+
+Input: a conversation, one {"content", "role"?, "timestamp"?} object per turn, as JSON lines (the coding-agent
+integration, the sessions API) or one JSON array. Any other text is chunked as usual (retain_chunk_size).
+ponytail: prose is not cut by topic; add paragraph units when that is measured.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import TypeVar
+
+from pydantic import BaseModel, Field
+
+PIECE_CHAR_CAP = 40_000  # one extract call never reads more than this; a longer piece is cut
+OUTLINE_HEAD_CHARS = 160  # how much of each turn the split call sees
+REPEATED_LINE_TURNS = 5  # a line in this many turns is boilerplate (rules, schemas re-sent every turn)
+MIN_PIECE_TURNS = 3
+
+M = TypeVar("M", bound=BaseModel)
+AskFn = Callable[[str, type[M], str], Awaitable[M]]
+
+
+@dataclass
+class Turn:
+    role: str
+    text: str
+    at: str = ""  # the turn's timestamp when the transcript carries one
+
+
+def turn_lines(content: str) -> list[str] | None:
+    """One JSON object per turn, each with a "content" ("role" and "timestamp" optional): JSON lines, or one JSON
+    array of such objects (re-serialised one per line). None when the text is not a conversation."""
+    if content.lstrip().startswith("["):
+        try:
+            items = json.loads(content)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(items, list) or not all(isinstance(o, dict) and "content" in o for o in items):
+            return None
+        return [json.dumps(o, ensure_ascii=False) for o in items] or None
+    lines = [ln for ln in content.splitlines() if ln.strip()]
+    for line in lines:
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(obj, dict) or "content" not in obj:
+            return None
+    return lines or None
+
+
+def is_conversation(content: str) -> bool:
+    return turn_lines(content) is not None
+
+
+def parse_turns(lines: list[str]) -> list[Turn]:
+    """Turns from turn_lines(), minus lines repeated across many turns after their first appearance, runs of
+    spaces collapsed (padded result tables)."""
+    raw = [
+        Turn(str(o.get("role", "unknown")), str(o["content"]), str(o.get("timestamp") or ""))
+        for o in map(json.loads, lines)
+    ]
+    seen_in = Counter(ln for t in raw for ln in set(t.text.splitlines()) if ln.strip())
+    shown: set[str] = set()
+    turns = []
+    for t in raw:
+        keep = []
+        for ln in t.text.splitlines():
+            if seen_in[ln] >= REPEATED_LINE_TURNS:
+                if ln in shown:
+                    continue
+                shown.add(ln)
+            if ln.strip():
+                keep.append(re.sub(r" {2,}", " ", ln).rstrip())
+        turns.append(Turn(t.role, "\n".join(keep), t.at))
+    return turns
+
+
+def outline(turns: list[Turn]) -> str:
+    return "\n".join(
+        f"#{i} {t.role[:1].upper()}{f' {t.at[:16]}' if t.at else ''} {len(t.text)}c | "
+        f"{' '.join(t.text.split())[:OUTLINE_HEAD_CHARS]}"
+        for i, t in enumerate(turns)
+    )
+
+
+def pieces_from_starts(turns: list[Turn], starts: list[int]) -> list[list[int]]:
+    """Consecutive pieces from the split's start turns: no gaps, no overlap, tiny tails joined to the piece
+    before them, and any piece over PIECE_CHAR_CAP cut so one call never reads too much."""
+    n = len(turns)
+    bounds = sorted({0, *(i for i in starts if 0 < i < n)}) + [n]
+    # A piece under MIN_PIECE_TURNS joins the piece before it: it is almost always a verdict/reflection tail cut off
+    # its task. The first piece has none before it, so it joins the next: a session's header line (the REF-ID turn
+    # the sessions API writes) split off alone left a piece with nothing to extract.
+    while len(bounds) > 2:
+        short = next((k for k in range(len(bounds) - 1) if bounds[k + 1] - bounds[k] < MIN_PIECE_TURNS), None)
+        if short is None:
+            break
+        del bounds[1 if short == 0 else short]
+    pieces: list[list[int]] = []
+    for a, b in zip(bounds, bounds[1:]):
+        cur: list[int] = []
+        size = 0
+        for i in range(a, b):
+            if cur and size + len(turns[i].text) > PIECE_CHAR_CAP:
+                pieces.append(cur)
+                cur, size = [], 0
+            cur.append(i)
+            size += len(turns[i].text)
+        if cur:
+            pieces.append(cur)
+    return pieces
+
+
+class Split(BaseModel):
+    starts: list[int] = Field(description="the turn id where each piece of work begins, in order")
+
+
+SPLIT_PROMPT = """Below is the outline of an AI agent's work session: one line per turn (id, role, size, opening). \
+Split it into consecutive pieces of work. A piece of work is one task the agent took on, from the request through \
+every attempt to its verdict or feedback and the agent's reflection on it: a piece never ends before the turn that \
+judges its outcome. Return the turn id where each piece starts. Do not merge separate tasks; do not split one task.
+
+OUTLINE ({n} turns):
+{outline}"""
+
+
+def reads_whole_document(config: object, content: str) -> bool:
+    """Whether retain must hand extraction this whole document rather than retain_chunk_size chunks: story chunking
+    cuts a conversation itself. Any other text is chunked as usual (cutting prose by topic is not done yet)."""
+    return getattr(config, "retain_chunking", None) == "story" and is_conversation(content)
+
+
+async def split_pieces(turns: list[Turn], ask: AskFn) -> list[list[int]]:
+    """One call reads the outline and says where each piece of work starts; the code turns that
+    into consecutive pieces."""
+    if len(turns) < 2 * MIN_PIECE_TURNS:
+        return [list(range(len(turns)))]
+    split = await ask(SPLIT_PROMPT.format(n=len(turns), outline=outline(turns)), Split, "retain_story_split")
+    return pieces_from_starts(turns, split.starts)
+
+
+async def piece_texts(content: str, ask: AskFn) -> list[str]:
+    """Each piece is the document's own lines for its turns (unchanged, timestamps and all). Text that is not a
+    conversation (a chunk of prose) is one piece."""
+    lines = turn_lines(content)
+    if lines is None:
+        return [content]
+    return ["\n".join(lines[i] for i in p) for p in await split_pieces(parse_turns(lines), ask)]

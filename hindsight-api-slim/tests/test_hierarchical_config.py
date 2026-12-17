@@ -114,6 +114,7 @@ async def test_hierarchical_fields_categorization():
 
     # Verify configurable fields include behavioral settings (safe to modify)
     assert "retain_extraction_mode" in configurable
+    assert "retain_chunking" in configurable
     assert "retain_mission" in configurable
     assert "retain_custom_instructions" in configurable
     assert "retain_chunk_size" in configurable
@@ -165,7 +166,7 @@ async def test_hierarchical_fields_categorization():
     assert "reflect_kb_search_apply_tags" in configurable
 
     # Verify count is correct
-    assert len(configurable) == 68
+    assert len(configurable) == 69
 
     # Verify credential fields (NEVER exposed)
     assert "llm_api_key" in credentials
