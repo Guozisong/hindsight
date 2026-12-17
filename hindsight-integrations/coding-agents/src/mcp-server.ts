@@ -165,8 +165,9 @@ async function main() {
   }
 }
 
-// Only auto-run when this file is executed directly (e.g. `node dist/mcp-server.js`) — importing
-// it (as src/mcp-server.test.ts does) must not start a real server.
+// Only auto-run when this file is executed directly (e.g. `node dist/mcp-server.js`, also through a
+// symlinked dir — see isEntryPoint) — importing it (as src/mcp-server.test.ts does) must not start
+// a real server.
 if (isEntryPoint(import.meta.url)) {
   main().catch((e) => {
     console.error("hindsight mcp-server failed:", e);

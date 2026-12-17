@@ -1,7 +1,16 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { isEntryPoint } from "./entry-point";
 
@@ -39,4 +48,17 @@ describe("isEntryPoint", () => {
     expect(isEntryPoint(url, join(dir, "missing.js"))).toBe(false);
     expect(isEntryPoint(url, undefined)).toBe(false);
   });
+});
+
+// Every entry point must go through isEntryPoint: a hand-written argv[1] check is how #7028 shipped
+// (the MCP server compared argv[1] to import.meta.url and broke through a symlink).
+it("no entry point checks process.argv[1] by hand", () => {
+  const src = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const offenders = (readdirSync(src, { recursive: true }) as string[])
+    .filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"))
+    .filter((f) => readFileSync(join(src, f), "utf8").includes("process.argv[1]"))
+    .map((f) => f.split("\\").join("/"));
+  // entry-point.ts is the check itself; installer.ts keeps an `installer.js` suffix fallback for
+  // source/dev invocations next to its isEntryPoint call.
+  expect(offenders.sort()).toEqual(["core/entry-point.ts", "installer.ts"]);
 });
