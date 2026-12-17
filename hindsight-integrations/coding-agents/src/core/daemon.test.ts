@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveConfig } from "./config";
 import {
   DAEMON_CONFIG_ENV,
@@ -24,6 +24,7 @@ vi.mock("node:child_process", async (importOriginal) => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });
 
 describe("connection modes", () => {
@@ -136,6 +137,12 @@ describe("daemonEnv", () => {
 });
 
 describe("ensureDaemon", () => {
+  // `preflightDaemon` also needs an LLM. It used to find one through the stubbed `which` above;
+  // the PATH probe no longer spawns (#7547), so name one instead of depending on the runner's PATH.
+  beforeEach(() => {
+    vi.stubEnv("HINDSIGHT_API_LLM_PROVIDER", "mock");
+  });
+
   // Cloud and self-hosted must not so much as probe a local port.
   it("touches nothing outside daemon mode", async () => {
     const cfg = resolveConfig({ apiUrl: "https://cloud.example" });
