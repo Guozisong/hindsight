@@ -2982,16 +2982,24 @@ async def _streaming_retain_batch(
     # `conn` is the pool: only Postgres acquires a connection for the probe.
     #
     # Once this same operation has committed the document's first sub-batch, though, that batch
-    # already deleted the old facts: every chunk left is one this operation wrote before the worker
-    # restarted, so a forced re-extraction resumes from them like any other retain (#7291).
+    # already deleted the old facts, so a later sub-batch that runs again after a worker restart
+    # resumes from the chunks it committed itself (#7291) instead of extracting them twice. It
+    # reads only its own positions: in a run that was never interrupted those are still empty, so
+    # a chunk whose text repeats one an earlier sub-batch just wrote is extracted as before.
     try:
-        if not force_reextract or await _operation_committed_document(pool, operation_id, effective_doc_id):
+        resumed_reextract = force_reextract and await _operation_committed_document(
+            pool, operation_id, effective_doc_id
+        )
+        if not force_reextract or resumed_reextract:
             existing_chunk_hashes = await _get_memories_recov().recovery_chunk_hashes(
                 backend=pool,
                 fq_table=fq_table,
                 bank_id=bank_id,
                 document_id=effective_doc_id,
                 content_hash=new_content_hash,
+                chunk_indices=(
+                    list(range(chunk_index_offset, chunk_index_offset + total_chunks)) if resumed_reextract else None
+                ),
             )
             if existing_chunk_hashes:
                 is_recovery = True
