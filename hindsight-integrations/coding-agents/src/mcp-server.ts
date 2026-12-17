@@ -12,11 +12,11 @@
  * interpolate `${workspaceFolder}` in `args`, so the installer passes the open workspace as
  * argv[2] rather than as a Hindsight env setting.
  */
-import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { type Config, isLive } from "./core/config";
+import { isEntryPoint } from "./core/entry-point";
 import { resolveHostMemory } from "./core/host-client";
 import { HindsightClient } from "./core/hindsight";
 import { buildLiveTools, buildPageTools, type ToolSpec } from "./core/page-tools";
@@ -167,7 +167,7 @@ async function main() {
 
 // Only auto-run when this file is executed directly (e.g. `node dist/mcp-server.js`) — importing
 // it (as src/mcp-server.test.ts does) must not start a real server.
-if (process.argv[1] && process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isEntryPoint(import.meta.url)) {
   main().catch((e) => {
     console.error("hindsight mcp-server failed:", e);
     process.exit(1);
