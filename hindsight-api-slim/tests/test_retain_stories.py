@@ -73,10 +73,8 @@ def test_only_a_conversation_on_a_story_bank_is_kept_whole():
 async def test_story_extraction_reads_each_piece_whole_and_maps_its_facts_back(monkeypatch):
     """Each conversation piece is one extraction input; prose passes through; facts and chunks point at their item.
     A split reply that misses the schema is asked again rather than failing the retain."""
-    from types import SimpleNamespace
-
     from hindsight_api.config import _get_raw_config
-    from hindsight_api.engine.response_models import TokenUsage
+    from hindsight_api.engine.response_models import LLMCallResult, TokenUsage
     from hindsight_api.engine.retain import fact_extraction
     from hindsight_api.engine.retain.types import ExtractedFact, ExtractionResult, RetainContent
 
@@ -84,7 +82,7 @@ async def test_story_extraction_reads_each_piece_whole_and_maps_its_facts_back(m
 
     class LLM:
         async def call(self, **kwargs):
-            return SimpleNamespace(
+            return LLMCallResult(
                 content=kwargs["response_format"].model_validate(next(replies)),
                 usage=TokenUsage(input_tokens=10, output_tokens=1, total_tokens=11),
             )

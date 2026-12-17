@@ -9255,6 +9255,9 @@ components:
         retain_extraction_mode:
           nullable: true
           type: string
+        retain_chunking:
+          nullable: true
+          type: string
         retain_custom_instructions:
           nullable: true
           type: string
