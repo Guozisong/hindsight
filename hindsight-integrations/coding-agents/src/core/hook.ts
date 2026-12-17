@@ -257,6 +257,10 @@ export async function buildHookOutput(args: {
    *  for hosts that never hand the SessionStart text to the model (Grok): there the turn-1 refresh
    *  is their only copy of the guide. */
   preambleOnFirstTurn?: boolean;
+  /** HookSpec.sessionStartReachesModel: counts as preambleOnFirstTurn when THIS session's
+   *  SessionStart recorded that it delivered the preamble. A session that predates the install, or
+   *  whose SessionStart was killed or failed, gets the guide from the turn-1 refresh as before. */
+  sessionStartReachesModel?: boolean;
   /** Paint the brand word in the notice — HookSpec.color. */
   color?: boolean;
 }): Promise<HookOutput> {
@@ -270,6 +274,9 @@ export async function buildHookOutput(args: {
 
   const cached = readSessionCache(cacheFile);
   const turns = (cached.turns ?? 0) + 1;
+  const preambleOnFirstTurn =
+    args.preambleOnFirstTurn === true ||
+    (args.sessionStartReachesModel === true && cached.preambleDelivered === true);
 
   // ── page roster (ids + titles only): refreshed on the cadence ────────
   // Started HERE, alongside the auto-inject below, which it does not depend on, and bounded by
@@ -438,11 +445,11 @@ export async function buildHookOutput(args: {
   // hindsight_search_pages when a question warrants it — an unprompted injection on
   // every turn (even a plain "yes") read as phantom research. The roster below keeps the tool
   // and the page names in front of the agent.
-  if (!live && cadence > 0 && turns % cadence === 0 && !(turns === 1 && args.preambleOnFirstTurn)) {
+  if (!live && cadence > 0 && turns % cadence === 0 && !(turns === 1 && preambleOnFirstTurn)) {
     // The full guide goes out once per session: in the preamble the model got before turn 1 (plugin
     // hosts, and hook hosts whose SessionStart text reaches it), else in the FIRST refresh. Later
     // refreshes are one line: re-sending ~5 KB the model already has was 90% of each block (#6597).
-    const short = args.preambleOnFirstTurn === true || turns > cadence;
+    const short = preambleOnFirstTurn || turns > cadence;
     blocks.push(buildRosterRefresh(pages, { ...toolGuideOpts(cfg), short }));
   }
   const kept = blocks.filter(Boolean);
@@ -584,11 +591,7 @@ export async function runHook(
     client,
     cacheFile,
     color: spec.color,
-    // Only when THIS session's SessionStart did deliver it: a session that predates the install, or
-    // whose SessionStart was killed or failed, gets the guide from the turn-1 refresh as before.
-    preambleOnFirstTurn:
-      spec.sessionStartReachesModel === true &&
-      readSessionCache(cacheFile).preambleDelivered === true,
+    sessionStartReachesModel: spec.sessionStartReachesModel,
   });
   // Mid-session heal: a bank with ZERO pages means the engine never built it (e.g. the session
   // predates the install, so no SessionStart and the first-prompt net already passed). Fire the
