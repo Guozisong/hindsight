@@ -977,7 +977,7 @@ retains without one (OpenClaw, Hermes, a plain `POST /memories`) the git-commit 
 `knowledge` label group is bank-wide too — it stamps `knowledge:*` tags on every fact, whoever wrote
 it — so the plugin adds it only alongside its missions, on a bank it sets up itself. A bank that
 already has a mission of its own gets only the strategies, which apply to the plugin's own retains
-and nothing else; its pages then stay empty unless you add the label group yourself. Releases before
+and nothing else (plus `entities_allow_free_form: true`, the server's own default); its pages then stay empty unless you add the label group yourself. Releases before
 this rule wrote `retain_default_strategy: "git"` on any bank without one: if other tools write to
 yours, clear that override in the control plane. To keep the plugin out of the bank's config
 entirely, set `manageBankConfig: false`.
