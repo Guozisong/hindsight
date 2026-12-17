@@ -251,11 +251,9 @@ export async function buildHookOutput(args: {
   cfg: Config;
   client: HookClient;
   cacheFile: string;
-  /** The model already got the full page preamble before turn 1 — the plugin hosts inject it on
-   *  turn 1, hook hosts with HookSpec.sessionStartReachesModel at SessionStart — and it carries the
-   *  roster and tool guide, so the turn-1 roster refresh would repeat it (#5977, #7222). Left off
-   *  for hosts that never hand the SessionStart text to the model (Grok): there the turn-1 refresh
-   *  is their only copy of the guide. */
+  /** The caller injects the full page preamble on turn 1 (plugin hosts), which already carries
+   *  the roster and tool guide, so the turn-1 roster refresh would repeat it (#5977). Hook hosts
+   *  use `sessionStartReachesModel` below instead. */
   preambleOnFirstTurn?: boolean;
   /** HookSpec.sessionStartReachesModel: counts as preambleOnFirstTurn when THIS session's
    *  SessionStart recorded that it delivered the preamble. A session that predates the install, or
