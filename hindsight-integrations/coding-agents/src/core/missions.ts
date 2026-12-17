@@ -765,7 +765,10 @@ export function codingBankManifest(
   // label group cannot tell this plugin's writes from another client's. So it comes with the
   // missions, as part of setting up a bank that is ours: a bank whose owner already wrote missions
   // is shared or hand-shaped, and gets no tagging group it did not ask for (#7020). Banks this
-  // plugin seeded have carried the group since their first pass, so they lose nothing.
+  // plugin seeded lose nothing: the group (key `knowledge`, unchanged since) has been in the same
+  // manifest as the missions since the first release (#2522), and until #3966 every pass re-sent
+  // it whole — so a bank whose missions the plugin wrote got the group in that same import. The
+  // one bank left without it is one whose owner deleted it, and that choice is now kept.
   const labels = Array.isArray(current.entity_labels) ? current.entity_labels : [];
   const [knowledgeGroup] = template.entity_labels;
   if (

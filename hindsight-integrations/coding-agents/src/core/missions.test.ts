@@ -423,6 +423,10 @@ describe("codingBankManifest (#3927)", () => {
     expect(Object.keys(shared.retain_strategies as object)).toContain("conversation");
     // A bank the plugin sets up itself never gets a default strategy either: it does not need one.
     expect(bankOf(undefined)).not.toHaveProperty("retain_default_strategy");
+    // And a default the owner chose is not rewritten.
+    expect(bankOf({ retain_default_strategy: "chat" })).not.toHaveProperty(
+      "retain_default_strategy"
+    );
   });
 
   it("still seeds the missions as a group, once (#2492)", () => {
