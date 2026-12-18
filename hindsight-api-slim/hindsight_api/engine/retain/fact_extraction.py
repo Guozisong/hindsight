@@ -96,19 +96,203 @@ def _extract_map_entities(
                 existing_texts_lower.add(label_str.lower())
 
 
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_DIM_STRIP_CHARS = " \t\r\n.,;:!?。，；：！？、\"'“”‘’「」『』()（）"
+_WHO_SPLIT_RE = re.compile(r"\s*(?:[,，、;/；&]|(?:\s+(?:and|with)\s+))\s*", re.IGNORECASE)
+_CHINESE_RELATIVE_DAYS_RE = re.compile(r"(\d{1,3})\s*(?:个)?天([前后])")
+_CHINESE_RELATIVE_WEEKS_RE = re.compile(r"(\d{1,2})\s*(?:个)?(?:周|星期|礼拜)([前后])")
+
+_EMPTY_FACT_PLACEHOLDERS = frozenset(
+    {
+        "n/a",
+        "na",
+        "none",
+        "null",
+        "unknown",
+        "unspecified",
+        "not applicable",
+        "not specified",
+        "无",
+        "暂无",
+        "未知",
+        "不适用",
+        "没有",
+        "未提及",
+        "未说明",
+        "不清楚",
+        "一般",
+    }
+)
+
+_NON_ENTITY_PRONOUNS = frozenset(
+    {
+        # Chinese bare unnamed pronouns and generic deictics
+        "我",
+        "你",
+        "您",
+        "他",
+        "她",
+        "它",
+        "我们",
+        "你们",
+        "他们",
+        "她们",
+        "它们",
+        "别人",
+        "大家",
+        "某人",
+        "有人",
+        "这个人",
+        "那个人",
+        "这个",
+        "那个",
+        "这里",
+        "那里",
+        "自己",
+        "本人",
+        "对方",
+        # English bare unnamed pronouns and generic placeholders
+        "i",
+        "me",
+        "my",
+        "you",
+        "your",
+        "he",
+        "him",
+        "his",
+        "she",
+        "her",
+        "it",
+        "its",
+        "we",
+        "us",
+        "they",
+        "them",
+        "someone",
+        "somebody",
+        "anyone",
+        "person",
+        "people",
+        "thing",
+        "things",
+        "something",
+        "nothing",
+        "n/a",
+        "none",
+        "null",
+        "unknown",
+    }
+)
+
+_USER_SELF_LABELS = frozenset({"user", "the user", "用户", "我", "本人"})
+
+
+def _contains_cjk(text: str | None) -> bool:
+    return bool(text and _CJK_CHAR_RE.search(text))
+
+
+def _extract_non_empty_field(llm_fact: dict[str, Any], field_name: str) -> Any:
+    """Return a fact field value unless it is empty or a known placeholder."""
+    value = llm_fact.get(field_name)
+    if not value or value == "" or value == [] or value == {}:
+        return None
+    if isinstance(value, str):
+        if value.strip().casefold() in _EMPTY_FACT_PLACEHOLDERS:
+            return None
+        return value
+    if str(value).strip().casefold() in _EMPTY_FACT_PLACEHOLDERS:
+        return None
+    return value
+
+
+def _normalize_dimension_text(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip(_DIM_STRIP_CHARS).casefold()
+
+
+def _is_cjk_dimension_redundant(dim_value: str, what_text: str, *, is_who: bool = False) -> bool:
+    """Whether a descriptive dimension only repeats information already stated in `what`."""
+    dim_norm = _normalize_dimension_text(dim_value)
+    if not dim_norm:
+        return True
+    what_norm = _normalize_dimension_text(what_text)
+    if dim_norm in what_norm:
+        return True
+    if is_who:
+        what_mentions_self = any(marker in what_norm for marker in ("用户", "我", "user"))
+        parts = [p for p in _WHO_SPLIT_RE.split(dim_value.strip()) if p.strip()]
+        if parts and all(
+            (part_norm := _normalize_dimension_text(part)) in what_norm
+            or (what_mentions_self and part_norm in _USER_SELF_LABELS)
+            for part in parts
+        ):
+            return True
+    return False
+
+
+def _build_combined_fact_text(
+    what: str,
+    when: str | None,
+    where: str | None,
+    who: str | None,
+    why: str | None,
+) -> str:
+    """Assemble combined fact text, avoiding redundant suffixes and English tags on CJK facts."""
+    combined_parts = [what]
+    if _contains_cjk(what):
+        if when and not _is_cjk_dimension_redundant(when, what):
+            combined_parts.append(f"时间：{when.strip()}")
+        if where and not _is_cjk_dimension_redundant(where, what):
+            combined_parts.append(f"地点：{where.strip()}")
+        if who and not _is_cjk_dimension_redundant(who, what, is_who=True):
+            combined_parts.append(f"人物：{who.strip()}")
+        if why and not _is_cjk_dimension_redundant(why, what):
+            combined_parts.append(why.strip())
+    else:
+        if when:
+            combined_parts.append(f"When: {when}")
+        if where:
+            combined_parts.append(f"Where: {where}")
+        if who:
+            combined_parts.append(f"Involving: {who}")
+        if why:
+            combined_parts.append(why)
+    return " | ".join(combined_parts)
+
+
+def _normalize_extracted_entities(entities: list[str], *, fact_text: str = "") -> list[str]:
+    """Clean free-form extracted entities: drop bare pronouns and unify user label on CJK facts."""
+    is_cjk = _contains_cjk(fact_text)
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in entities:
+        name = raw.strip().strip("\"'“”‘’「」『』").strip()
+        if not name:
+            continue
+        key = name.casefold()
+        if key in _NON_ENTITY_PRONOUNS:
+            continue
+        if is_cjk and key in ("user", "the user"):
+            name = "用户"
+            key = name
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(name)
+    return cleaned
+
+
 def _infer_temporal_date(fact_text: str, event_date: datetime | None) -> str | None:
     """
     Infer a temporal date from fact text when LLM didn't provide occurred_start.
 
     This is a fallback for when the LLM fails to extract temporal information
-    from relative time expressions like "last night", "yesterday", etc.
+    from relative time expressions like "last night", "yesterday", "昨天", "上周", etc.
     """
     if event_date is None:
         return None
 
     fact_lower = fact_text.lower()
 
-    # Map relative time expressions to day offsets
+    # Map English relative time expressions to day offsets
     temporal_patterns = {
         r"\blast night\b": -1,
         r"\byesterday\b": -1,
@@ -128,6 +312,66 @@ def _infer_temporal_date(fact_text: str, event_date: datetime | None) -> str | N
 
     for pattern, offset_days in temporal_patterns.items():
         if re.search(pattern, fact_lower):
+            target_date = event_date + timedelta(days=offset_days)
+            return target_date.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+
+    # Chinese numeric relative offsets (e.g. "3天前", "2周后")
+    days_match = _CHINESE_RELATIVE_DAYS_RE.search(fact_text)
+    if days_match:
+        delta = int(days_match.group(1))
+        offset = -delta if days_match.group(2) == "前" else delta
+        target_date = event_date + timedelta(days=offset)
+        return target_date.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+
+    weeks_match = _CHINESE_RELATIVE_WEEKS_RE.search(fact_text)
+    if weeks_match:
+        delta = int(weeks_match.group(1)) * 7
+        offset = -delta if weeks_match.group(2) == "前" else delta
+        target_date = event_date + timedelta(days=offset)
+        return target_date.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+
+    # Chinese relative time expressions (ordered specific -> general)
+    chinese_temporal_patterns = (
+        ("大前天", -3),
+        ("前天", -2),
+        ("大后天", 3),
+        ("后天", 2),
+        ("昨天", -1),
+        ("昨晚", -1),
+        ("昨夜", -1),
+        ("昨日", -1),
+        ("今天", 0),
+        ("今日", 0),
+        ("今早", 0),
+        ("今晨", 0),
+        ("今晚", 0),
+        ("明天", 1),
+        ("明日", 1),
+        ("明早", 1),
+        ("明晚", 1),
+        ("上周", -7),
+        ("上星期", -7),
+        ("上礼拜", -7),
+        ("本周", 0),
+        ("这周", 0),
+        ("这星期", 0),
+        ("这礼拜", 0),
+        ("下周", 7),
+        ("下星期", 7),
+        ("下礼拜", 7),
+        ("上个月", -30),
+        ("上月", -30),
+        ("这个月", 0),
+        ("本月", 0),
+        ("下个月", 30),
+        ("下月", 30),
+        ("去年", -365),
+        ("今年", 0),
+        ("明年", 365),
+    )
+
+    for phrase, offset_days in chinese_temporal_patterns:
+        if phrase in fact_text:
             target_date = event_date + timedelta(days=offset_days)
             return target_date.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
 
@@ -368,7 +612,7 @@ def _split_chunk_for_output_retry(chunk: str) -> tuple[str, str] | None:
     search_end = min(len(stripped), mid_point + search_range)
 
     best_split = mid_point
-    for ending in [". ", "! ", "? ", "\n\n"]:
+    for ending in [". ", "! ", "? ", "。", "！", "？", "\n\n"]:
         pos = stripped.rfind(ending, search_start, search_end)
         if pos != -1:
             best_split = pos + len(ending)
@@ -578,8 +822,13 @@ _RECURSIVE_TEXT_SEPARATORS = [
     ". ",  # Sentence endings
     "! ",  # Exclamations
     "? ",  # Questions
+    "。",  # Chinese sentence endings
+    "！",  # Chinese exclamations
+    "？",  # Chinese questions
     "; ",  # Semicolons
+    "；",  # Chinese semicolons
     ", ",  # Commas
+    "，",  # Chinese commas
     " ",  # Words
     "",  # Characters (last resort)
 ]
@@ -1225,7 +1474,8 @@ Wrong:   entities as an array of objects with a "text" key ← never use this fo
 Use an empty array [] only when the fact truly names nothing.
 
 Include: people names, organizations, places, key objects, abstract concepts (career, friendship, etc.)
-Always include "user" when fact is about the user."""
+When the fact is about the user, include the user entity consistently in the input text's own language (never mix languages for the user entity).
+NEVER include bare unnamed pronouns as entities (e.g. "he", "she", "it", "they", "someone", or their equivalents in other languages)."""
 
 _VERBATIM_ENTITIES_RULE = "\n- Extract all entities (people, places, organizations, objects, concepts)."
 
@@ -1325,7 +1575,7 @@ SELECTIVITY - CRITICAL (Reduces 90% of unnecessary output)
 ══════════════════════════════════════════════════════════════════════════
 
 ONLY extract facts that are:
-✅ Personal info: names, relationships, roles, background
+✅ Personal info: names, relationships, roles, background (preserve kinship/relationship context, e.g., user's mother/partner/manager)
 ✅ Preferences: likes, dislikes, habits, interests (e.g., "Alice likes coffee")
    An instruction for the task at hand is a decision, not a preference: keep what it was for (e.g., "For the billing service, user chose Postgres", not "User prefers Postgres")
 ✅ Significant events: milestones, decisions, achievements, changes
@@ -1362,9 +1612,9 @@ Output: ONLY 2 facts (skip greetings, weather, coffee):
 2. what="Emily married Sarah at rooftop garden", who="Emily (user's friend), Sarah", occurred_start="2024-06-09", entities=["Emily", "Sarah", "wedding"]
 
 Example 2 - Professional context:
-Input: "Alice has 5 years of Kubernetes experience and holds CKA certification. She's been leading the infrastructure team since March. By the way, she prefers dark roast coffee."
+Input: "Alice has 5 years of Kubernetes experience and holds CKA certification. She's been leading the infrastructure team since March. Anyway, let me know when you're free to sync."
 
-Output: ONLY 2 facts (skip coffee preference - too trivial):
+Output: ONLY 2 facts (skip scheduling chatter - no lasting substance):
 1. what="Alice has 5 years Kubernetes experience, CKA certified", who="Alice", entities=["Alice", "Kubernetes", "CKA"]
 2. what="Alice leads infrastructure team since March", who="Alice", entities=["Alice", "infrastructure"]
 
@@ -2581,12 +2831,9 @@ async def _extract_facts_from_chunk(
                     has_malformed_facts = True
                     continue
 
-                # Helper to get non-empty value
+                # Helper to get non-empty value (filters empty containers and N/A / CJK placeholders)
                 def get_value(field_name):
-                    value = llm_fact.get(field_name)
-                    if value and value != "" and value != [] and value != {} and str(value).upper() != "N/A":
-                        return value
-                    return None
+                    return _extract_non_empty_field(llm_fact, field_name)
 
                 # NEW FORMAT: what, when, where, who, why (all required)
                 what = get_value("what")
@@ -2644,21 +2891,7 @@ async def _extract_facts_from_chunk(
                 if extraction_mode == "verbatim":
                     combined_text = ""
                 else:
-                    combined_parts = [what]
-
-                    if when:
-                        combined_parts.append(f"When: {when}")
-
-                    if where:
-                        combined_parts.append(f"Where: {where}")
-
-                    if who:
-                        combined_parts.append(f"Involving: {who}")
-
-                    if why:
-                        combined_parts.append(why)
-
-                    combined_text = " | ".join(combined_parts)
+                    combined_text = _build_combined_fact_text(what, when, where, who, why)
 
                 # Add temporal fields
                 # For events: occurred_start/occurred_end (when the event happened)
@@ -2680,7 +2913,10 @@ async def _extract_facts_from_chunk(
 
                 # Entities are plain strings. Older prompts taught a {"text": ...}
                 # object form, so keep unwrapping it for models that still emit it.
-                validated_entities = _coerce_entity_strings(get_value("entities"))
+                validated_entities = _normalize_extracted_entities(
+                    _coerce_entity_strings(get_value("entities")),
+                    fact_text=combined_text or chunk,
+                )
 
                 # Post-process label entities from structured labels object
                 entity_labels_raw = config.entity_labels
@@ -3615,10 +3851,7 @@ async def extract_facts_from_contents_batch_api(
                 continue
 
             def get_value(field_name):
-                value = llm_fact.get(field_name)
-                if value and value != "" and value != [] and value != {} and str(value).upper() != "N/A":
-                    return value
-                return None
+                return _extract_non_empty_field(llm_fact, field_name)
 
             what = get_value("what")
             if not what:
@@ -3662,16 +3895,7 @@ async def extract_facts_from_contents_batch_api(
                 fact_type = "experience" if raw_fact_kind == "assistant" else "world"
 
             # Build combined fact text
-            combined_parts = [what]
-            if when:
-                combined_parts.append(f"When: {when}")
-            if where:
-                combined_parts.append(f"Where: {where}")
-            if who:
-                combined_parts.append(f"Involving: {who}")
-            if why:
-                combined_parts.append(why)
-            combined_text = " | ".join(combined_parts)
+            combined_text = _build_combined_fact_text(what, when, where, who, why)
 
             # Temporal fields
             # A kwargs BAG for `Fact(**fact_data)` below: its inferred value type is the union of
@@ -3698,7 +3922,10 @@ async def extract_facts_from_contents_batch_api(
 
             # Entities are plain strings. Older prompts taught a {"text": ...}
             # object form, so keep unwrapping it for models that still emit it.
-            validated_entities = _coerce_entity_strings(get_value("entities"))
+            validated_entities = _normalize_extracted_entities(
+                _coerce_entity_strings(get_value("entities")),
+                fact_text=combined_text or chunk_content,
+            )
 
             # Post-process label entities from structured labels object
             entity_labels_raw = config.entity_labels
