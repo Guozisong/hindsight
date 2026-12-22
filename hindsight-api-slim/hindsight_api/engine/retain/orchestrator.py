@@ -1513,6 +1513,7 @@ async def _extract_and_embed(
     fact_filter: "RetainFactFilter | None" = None,
     vlm_config: "LLMConfig | None" = None,
     document_id: str | None = None,
+    bank_id: str | None = None,
 ) -> _EmbeddedExtraction:
     """Shared pipeline: extract facts from contents and generate embeddings."""
     set_stage("retain.extract_and_embed")
@@ -1560,6 +1561,32 @@ async def _extract_and_embed(
     async with _timing.timed("embed"):
         embeddings = await embedding_processing.generate_embeddings_batch(embeddings_model, augmented_texts)
     log_buffer.append(f"  Generate embeddings: {len(embeddings)} embeddings in {time.perf_counter() - step_start:.3f}s")
+
+    from . import memory_upsert
+
+    if memory_upsert.is_memory_upsert_enabled() and extracted_facts:
+        upsert = await memory_upsert.apply_memory_aware_upsert(
+            extracted_facts,
+            embeddings,
+            pool=pool,
+            bank_id=bank_id or (fact_filter.bank_id if fact_filter is not None else None),
+            llm_config=llm_config,
+            embeddings_model=embeddings_model,
+            format_date_fn=format_date_fn,
+            exclude_document_id=document_id,
+            log_buffer=log_buffer,
+        )
+        if len(upsert.extracted_facts) < len(extracted_facts):
+            remapped_relations = _remap_causal_relations(
+                [f.causal_relations for f in extracted_facts],
+                upsert.retained_index_by_original,
+            )
+            for fact, relations in zip(upsert.extracted_facts, remapped_relations, strict=True):
+                fact.causal_relations = relations
+        extracted_facts = upsert.extracted_facts
+        embeddings = upsert.embeddings
+        if not extracted_facts:
+            return _EmbeddedExtraction([], [], chunks, usage)
 
     fact_batch = _process_extracted_facts(extracted_facts, embeddings)
 
@@ -3223,6 +3250,7 @@ async def _streaming_retain_batch(
                     fact_filter=fact_filter,
                     vlm_config=vlm_config,
                     document_id=effective_doc_id,
+                    bank_id=bank_id,
                 )
             finally:
                 reset_call_metadata(meta_token)
@@ -4628,6 +4656,7 @@ async def _try_delta_retain(
                 fact_filter=fact_filter,
                 vlm_config=vlm_config,
                 document_id=effective_doc_id,
+                bank_id=bank_id,
             )
         finally:
             reset_call_metadata(meta_token)

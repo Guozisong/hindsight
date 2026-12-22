@@ -1,9 +1,20 @@
-# Fast local overlay image for deploying Hindsight API extraction optimizations
+# Fast local overlay image for deploying Hindsight API extraction & memory-upsert optimizations.
 # Reuses pre-built dependencies, embedded PostgreSQL, local ML models, and Control Plane
 # from the official base image while overlaying locally modified Python modules.
 ARG BASE_IMAGE=images.hindsight.ai/hindsight:1.3.2
 FROM ${BASE_IMAGE}
 
+ENV HINDSIGHT_API_RETAIN_MEMORY_UPSERT=true \
+    HINDSIGHT_API_RETAIN_COMPANION_GATE=true
+
 COPY --chown=hindsight:hindsight \
     hindsight-api-slim/hindsight_api/engine/retain/fact_extraction.py \
     /app/api/hindsight_api/engine/retain/fact_extraction.py
+
+COPY --chown=hindsight:hindsight \
+    hindsight-api-slim/hindsight_api/engine/retain/memory_upsert.py \
+    /app/api/hindsight_api/engine/retain/memory_upsert.py
+
+COPY --chown=hindsight:hindsight \
+    hindsight-api-slim/hindsight_api/engine/retain/orchestrator.py \
+    /app/api/hindsight_api/engine/retain/orchestrator.py

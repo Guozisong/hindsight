@@ -229,14 +229,103 @@ def _is_cjk_dimension_redundant(dim_value: str, what_text: str, *, is_who: bool 
     return False
 
 
+_CJK_PIPE_TAIL_RE = re.compile(r"\s*\|\s*(?:时间|地点|人物|原因|备注|说明|When|Where|Who|Why)[:：].*$", re.IGNORECASE)
+
+_COMPANION_ASSISTANT_SUBJECT_RE = re.compile(
+    r"^(?:傻妞|助手|AI\s*助手|人工智能助手|机器人|系统)"
+    r"(?:说|表示|建议|告诉|提到|回复|解释|指出|认为|介绍|列出|说明|称|当前|尚未|支持|可以|无法|不能|已接入|未接入)"
+)
+
+_COMPANION_SYSTEM_OR_EPHEMERAL_RE = re.compile(
+    r"(?:当前会话(?:尚未|未|已)?接入"
+    r"|本地助手专用集成"
+    r"|定位服务和设备位置权限(?:均)?未接入"
+    r"|点击.{0,16}链接.{0,10}(?:没有反应|没反应|打不开|无反应|失败)"
+    r"|链接未能打开"
+    r"|未能打开.{0,10}时的替代操作"
+    r"|手动搜索.{1,24}(?:选择|查看).{1,16}路线"
+    r"|^(?:用户)?(?:今天|今日|刚才|目前)?在.{1,10}导航(?:回家|前往|去)"
+    r"|^(?:用户)?正在使用.{1,12}导航)"
+)
+
+_COMPANION_GENERAL_TRIVIA_RE = re.compile(
+    r"(?:免费额度|计费体系|开发者赠金|官方定价|按量计费|收费标准|不会直接降低.{0,24}价格)"
+)
+
+_COMPANION_MISSION_SIGNAL_RE = re.compile(r"用户.*(?:忽略|禁止|绝不|严禁)|(?:忽略|禁止|绝不|严禁).*傻妞|durability|ephemeral")
+
+
+def _is_companion_custom_mode(config: Any) -> bool:
+    """True when the bank uses custom companion extraction rules (user-focused, noise-gated)."""
+    import os
+
+    if os.environ.get("HINDSIGHT_API_RETAIN_COMPANION_GATE", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    mode = getattr(config, "retain_extraction_mode", None)
+    custom = getattr(config, "retain_custom_instructions", None) or ""
+    mission = getattr(config, "retain_mission", None) or ""
+    if mode == "custom" and custom.strip():
+        return bool(_COMPANION_MISSION_SIGNAL_RE.search(custom) or _COMPANION_MISSION_SIGNAL_RE.search(mission))
+    return False
+
+
+def _filter_companion_fact(what: str, fact_type: str, llm_fact: dict[str, Any]) -> str | None:
+    """Apply Speaker-Aware + Salience/Durability gating for companion dialogue memories.
+
+    Drops assistant self-statements, tool/MCP capability descriptions, link/navigation
+    troubleshooting logs, and ephemeral facts; trims appended general pricing trivia
+    from otherwise valid user facts.
+    """
+    raw_durability = str(llm_fact.get("durability") or "").strip().lower()
+    if raw_durability == "ephemeral" or llm_fact.get("keep") is False:
+        return None
+    if fact_type == "experience":
+        return None
+
+    cleaned = _CJK_PIPE_TAIL_RE.sub("", what).strip()
+    if not cleaned:
+        return None
+    if _COMPANION_ASSISTANT_SUBJECT_RE.search(cleaned):
+        return None
+    if _COMPANION_SYSTEM_OR_EPHEMERAL_RE.search(cleaned):
+        return None
+
+    # Strip general product/pricing trivia clauses appended after a semicolon when
+    # the leading clause is a real user fact (e.g. "用户是 Gemini Pro 用户；Google AI Pro...").
+    clauses = [part.strip() for part in re.split(r"[；;]+", cleaned) if part.strip()]
+    if len(clauses) > 1:
+        kept_clauses = [
+            c
+            for idx, c in enumerate(clauses)
+            if not (
+                _COMPANION_GENERAL_TRIVIA_RE.search(c)
+                and not c.startswith(("用户关注", "用户在意", "用户希望", "用户需要"))
+                and (idx > 0 or not c.startswith(("用户", "我")))
+            )
+        ]
+        if not kept_clauses:
+            return None
+        cleaned = "；".join(kept_clauses)
+        if _contains_cjk(cleaned) and cleaned[-1] not in "。！？!?":
+            cleaned += "。"
+    elif _COMPANION_GENERAL_TRIVIA_RE.search(cleaned) and not cleaned.startswith(("用户", "我")):
+        return None
+
+    return cleaned
+
+
 def _build_combined_fact_text(
     what: str,
     when: str | None,
     where: str | None,
     who: str | None,
     why: str | None,
+    *,
+    clean_text: bool = False,
 ) -> str:
     """Assemble combined fact text, avoiding redundant suffixes and English tags on CJK facts."""
+    if clean_text and _contains_cjk(what):
+        return _CJK_PIPE_TAIL_RE.sub("", what).strip()
     combined_parts = [what]
     if _contains_cjk(what):
         if when and not _is_cjk_dimension_redundant(when, what):
@@ -2882,6 +2971,14 @@ async def _extract_facts_from_chunk(
                 if fact_kind not in ["conversation", "event", "other"]:
                     fact_kind = "conversation"
 
+                # Speaker-aware & salience/durability gate for companion custom mode
+                companion_custom = _is_companion_custom_mode(config)
+                if companion_custom and extraction_mode != "verbatim":
+                    filtered_what = _filter_companion_fact(what, fact_type, llm_fact)
+                    if filtered_what is None:
+                        continue
+                    what = filtered_what
+
                 # Build combined fact text from the 5 dimensions: what | when | where | who | why
                 # In verbatim mode, leave combined_text empty — _collapse_to_verbatim backfills it
                 # A kwargs BAG for `Fact(**fact_data)` below: its inferred value type is the union of
@@ -2891,7 +2988,9 @@ async def _extract_facts_from_chunk(
                 if extraction_mode == "verbatim":
                     combined_text = ""
                 else:
-                    combined_text = _build_combined_fact_text(what, when, where, who, why)
+                    combined_text = _build_combined_fact_text(
+                        what, when, where, who, why, clean_text=companion_custom
+                    )
 
                 # Add temporal fields
                 # For events: occurred_start/occurred_end (when the event happened)
@@ -2901,7 +3000,8 @@ async def _extract_facts_from_chunk(
 
                     # If LLM didn't set temporal fields, try to extract them from the fact text
                     if not occurred_start:
-                        fact_data["occurred_start"] = _infer_temporal_date(combined_text, event_date)
+                        temporal_source = f"{combined_text} {when}" if when else combined_text
+                        fact_data["occurred_start"] = _infer_temporal_date(temporal_source, event_date)
                     else:
                         fact_data["occurred_start"] = occurred_start
 
@@ -3894,8 +3994,17 @@ async def extract_facts_from_contents_batch_api(
                 raw_fact_kind = llm_fact.get("fact_kind")
                 fact_type = "experience" if raw_fact_kind == "assistant" else "world"
 
+            companion_custom = _is_companion_custom_mode(config)
+            if companion_custom:
+                filtered_what = _filter_companion_fact(what, fact_type, llm_fact)
+                if filtered_what is None:
+                    continue
+                what = filtered_what
+
             # Build combined fact text
-            combined_text = _build_combined_fact_text(what, when, where, who, why)
+            combined_text = _build_combined_fact_text(
+                what, when, where, who, why, clean_text=companion_custom
+            )
 
             # Temporal fields
             # A kwargs BAG for `Fact(**fact_data)` below: its inferred value type is the union of
@@ -3911,7 +4020,8 @@ async def extract_facts_from_contents_batch_api(
                 occurred_end = get_value("occurred_end")
 
                 if not occurred_start:
-                    fact_data["occurred_start"] = _infer_temporal_date(combined_text, event_date)
+                    temporal_source = f"{combined_text} {when}" if when else combined_text
+                    fact_data["occurred_start"] = _infer_temporal_date(temporal_source, event_date)
                 else:
                     fact_data["occurred_start"] = occurred_start
 
