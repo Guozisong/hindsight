@@ -15,6 +15,7 @@ from hindsight_api.engine.retain.fact_extraction import (
 )
 from hindsight_api.engine.retain.memory_upsert import (
     apply_memory_aware_upsert,
+    char_bigram_jaccard,
     cosine_similarity,
     deduplicate_intra_batch,
     normalize_fact_text,
@@ -76,14 +77,14 @@ class TestCompanionExtractionGates:
 
 class TestMemoryAwareUpsert:
     def test_intra_batch_dedup_keeps_richer_fact(self):
-        f1 = ExtractedFact(fact_text="用户在拱墅区上班。", fact_type="world", entities=["用户", "拱墅区"])
+        f1 = ExtractedFact(fact_text="用户骑自行车上下班。", fact_type="world", entities=["用户", "骑自行车"])
         f2 = ExtractedFact(
-            fact_text="用户目前在杭州联华华商集团上班，工作地点在杭州市拱墅区。",
+            fact_text="用户平时骑自行车上下班。",
             fact_type="world",
-            entities=["用户", "杭州联华华商集团", "拱墅区"],
+            entities=["用户", "骑自行车"],
         )
         f3 = ExtractedFact(fact_text="用户喜欢喝可乐。", fact_type="world", entities=["用户", "可乐"])
-        # f1 & f2 have high cosine similarity (>= 0.90), f3 is orthogonal
+        # f1 & f2 share both high cosine (>= 0.90) AND high lexical 2-gram overlap
         embs = [[1.0, 0.0, 0.0], [0.99, 0.14, 0.0], [0.0, 0.0, 1.0]]
         kept, kept_embs, idx_map = deduplicate_intra_batch([f1, f2, f3], embs)
         assert len(kept) == 2
@@ -91,6 +92,58 @@ class TestMemoryAwareUpsert:
         assert kept[1].fact_text == f3.fact_text
         assert idx_map == [None, 0, 1]
         assert len(kept_embs) == 2
+
+    def test_anisotropic_high_cosine_never_drops_unrelated_chinese_facts(self):
+        # Regression test: English-only embeddings (bge-small-en-v1.5) assign 0.95+ cosine
+        # similarity to unrelated Chinese facts. Intra-batch dedup must preserve ALL distinct facts.
+        f_home = ExtractedFact(fact_text="用户目前住在闸弄口地铁站附近。", fact_type="world")
+        f_work = ExtractedFact(fact_text="用户目前就职于庆春路86号的公司。", fact_type="world")
+        f_commute = ExtractedFact(fact_text="用户通常在早上八点上班、下午五点下班，并以骑自行车方式通勤。", fact_type="world")
+        embs = [[1.0, 0.0], [0.99, 0.14], [0.98, 0.20]]
+        kept, _, idx_map = deduplicate_intra_batch([f_home, f_work, f_commute], embs)
+        assert len(kept) == 3
+        assert idx_map == [0, 1, 2]
+        assert char_bigram_jaccard(normalize_fact_text(f_home.fact_text), normalize_fact_text(f_commute.fact_text)) < 0.1
+
+    @pytest.mark.asyncio
+    async def test_cross_document_high_cosine_unrelated_chinese_routes_to_llm_not_fast_noop(self):
+        # Regression test: "喜欢吃恰巴塔口感的面包" vs "用户的家乡是四川巴中" with cosine=0.96
+        # must NOT fast-NOOP; it must consult the LLM and remain ADD.
+        hometown_id = str(uuid.uuid4())
+        llm_called = []
+
+        class FakeConn:
+            async def fetch(self, sql, *args):
+                return [{"id": uuid.UUID(hometown_id), "text": "用户的家乡是四川巴中。", "similarity": 0.96}]
+
+        class FakePool:
+            ops = None
+
+            async def acquire(self):
+                return FakeConn()
+
+            async def release(self, conn):
+                return None
+
+        class FakeLLM:
+            async def call(self, **kwargs):
+                llm_called.append(True)
+                return SimpleNamespace(content='{"decisions":[{"index":0,"action":"ADD","supersede_ids":[],"merged_text":""}]}')
+
+        f_bread = ExtractedFact(fact_text="用户喜欢吃恰巴塔这类外皮有嚼劲、内部大孔洞松软口感的面包。", fact_type="world")
+        res = await apply_memory_aware_upsert(
+            [f_bread],
+            [[1.0, 0.0]],
+            pool=FakePool(),
+            bank_id="shanniu",
+            llm_config=FakeLLM(),
+            embeddings_model=object(),
+            format_date_fn=lambda dt: "December 2026",
+            exclude_document_id="doc-w1",
+        )
+        assert llm_called == [True]
+        assert res.dropped_count == 0
+        assert [f.fact_text for f in res.extracted_facts] == [f_bread.fact_text]
 
     @pytest.mark.asyncio
     async def test_cross_document_fast_noop_and_gray_zone_update(self, monkeypatch):
@@ -118,8 +171,8 @@ class TestMemoryAwareUpsert:
                     return [
                         {
                             "id": uuid.UUID(old_work_id),
-                            "text": "用户目前在杭州联华华商集团上班，工作地点在杭州市拱墅区。",
-                            "similarity": 0.94,
+                            "text": "用户在拱墅区上班。",
+                            "similarity": 0.96,
                         }
                     ]
                 if vec_str.startswith("[0.000000,1.000000"):

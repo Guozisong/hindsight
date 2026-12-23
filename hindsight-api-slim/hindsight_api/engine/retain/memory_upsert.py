@@ -44,19 +44,22 @@ from .types import ExtractedFact
 logger = logging.getLogger(__name__)
 
 _NORM_STRIP_RE = re.compile(r"[\s\W_]+", re.UNICODE)
+_SELF_SUBJECT_PREFIX_RE = re.compile(r"^(?:用户的|用户|theuser|user)")
 
 INTRA_BATCH_SIM_THRESHOLD = 0.90
+INTRA_BATCH_LEXICAL_THRESHOLD = 0.65
 VECTOR_CANDIDATE_THRESHOLD = 0.78
-FAST_NOOP_SIM_THRESHOLD = 0.92
+FAST_NOOP_SIM_THRESHOLD = 0.94
+FAST_NOOP_LEXICAL_THRESHOLD = 0.72
 FAST_SUPERSEDE_SIM_THRESHOLD = 0.85
 
 _UPSERT_SYSTEM_PROMPT = """你是长期记忆库写入决策器，负责在写入新事实前对照已有记忆去重与演进。
 严格输出合法 JSON 对象：{"decisions":[{"index":0,"action":"ADD|NOOP|UPDATE","supersede_ids":[],"merged_text":""}]}。
 
 决策规则：
-1. NOOP：已有记忆已经完整覆盖这条新事实（仅换了说法、是一次性导航/过程复述、或信息比已有记忆更简略），直接丢弃不重复写入。
-2. ADD：这是与已有记忆不同维度或并列的新信息（例如已有“喜欢喝可乐”，新增“喜欢跑步”或“喜欢喝美式”），独立保留。
-3. UPDATE：新事实补充了已有记忆的细节（例如已有“骑车上下班”，新增“骑车偏好避开车流人流的清静路线”），或明确更新/更正了旧状态（如搬家、换工作、计划调整、偏好反转）。
+1. NOOP：已有记忆已经完整覆盖这条新事实（仅换了说法、是一次性过程复述、或信息比已有记忆更简略），直接丢弃不重复写入。
+2. ADD：这是与已有记忆**不同主题或不同维度**的新信息（例如“住址”与“通勤方式”、“家乡”与“饮食口味”、“上班时间”与“面包偏好”），即使主语都是“用户”也必须独立保留，绝不可误判为 NOOP 或覆盖。
+3. UPDATE：新事实与某条已有记忆说的是**同一主题/同一维度**，补充了更完整细节（例如已有“骑车上下班”，新增“骑车偏好避开车流人流的清静路线”），或明确更新/更正了旧状态（如搬家、换工作、计划调整、偏好反转）。
    - 此时必须在 supersede_ids 中只填写被替代/合并的已有记忆 id（必须严格来自该候选的 existing 列表）；
    - 在 merged_text 中写出合并更新后的单句干净中文事实（不要带 `| 时间：...` 等拼接后缀）。
 4. 每个 candidate index 必须恰好输出一条决策，不要编造不存在的 id，不要输出任何额外解释。"""
@@ -94,6 +97,35 @@ def normalize_fact_text(text: str) -> str:
     return _NORM_STRIP_RE.sub("", nfkc)
 
 
+def _strip_self_subject(norm: str) -> str:
+    """Strip common leading user-subject tokens so lexical overlap measures content, not '用户'."""
+    stripped = _SELF_SUBJECT_PREFIX_RE.sub("", norm)
+    return stripped if len(stripped) >= 2 else norm
+
+
+def char_bigram_jaccard(norm_a: str, norm_b: str) -> float:
+    """Character 2-gram Jaccard similarity on subject-stripped normalized text.
+
+    Guards deterministic vector thresholds against anisotropic or English-only
+    embeddings (e.g. `bge-small-en-v1.5`) that assign 0.90+ cosine similarity to
+    completely unrelated Chinese sentences.
+    """
+    a = _strip_self_subject(norm_a)
+    b = _strip_self_subject(norm_b)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    if len(a) < 2 or len(b) < 2:
+        set_a = set(a)
+        set_b = set(b)
+    else:
+        set_a = {a[i : i + 2] for i in range(len(a) - 1)}
+        set_b = {b[i : i + 2] for i in range(len(b) - 1)}
+    union = len(set_a | set_b)
+    return (len(set_a & set_b) / union) if union else 0.0
+
+
 def cosine_similarity(a: list[float], b: list[float]) -> float:
     """Compute cosine similarity between two dense vectors."""
     if not a or not b or len(a) != len(b):
@@ -114,8 +146,9 @@ def deduplicate_intra_batch(
     embeddings: list[list[float]],
     *,
     sim_threshold: float = INTRA_BATCH_SIM_THRESHOLD,
+    lexical_threshold: float = INTRA_BATCH_LEXICAL_THRESHOLD,
 ) -> tuple[list[ExtractedFact], list[list[float]], list[int | None]]:
-    """Collapse exact, contained, or near-duplicate facts within a single batch."""
+    """Collapse exact, contained, or lexically-confirmed near-duplicate facts within a batch."""
     if len(facts) <= 1:
         return list(facts), list(embeddings), list(range(len(facts)))
 
@@ -131,10 +164,13 @@ def deduplicate_intra_batch(
         for k_pos, (k_norm, k_emb) in enumerate(zip(kept_norms, kept_embeddings, strict=True)):
             if not norm or not k_norm:
                 continue
-            if norm == k_norm or norm in k_norm or k_norm in norm:
+            if norm == k_norm or (min(len(norm), len(k_norm)) >= 4 and (norm in k_norm or k_norm in norm)):
                 matched_pos = k_pos
                 break
-            if cosine_similarity(emb, k_emb) >= sim_threshold:
+            if (
+                char_bigram_jaccard(norm, k_norm) >= lexical_threshold
+                and cosine_similarity(emb, k_emb) >= sim_threshold
+            ):
                 matched_pos = k_pos
                 break
 
@@ -166,7 +202,7 @@ async def _query_similar_existing(
     *,
     exclude_document_id: str | None = None,
     min_similarity: float = VECTOR_CANDIDATE_THRESHOLD,
-    limit: int = 3,
+    limit: int = 8,
 ) -> list[list[ExistingMemoryMatch]]:
     """Find top-K valid existing memories in `bank_id` for each candidate embedding."""
     if not pool or not bank_id or not embeddings:
@@ -379,23 +415,41 @@ async def apply_memory_aware_upsert(
         if not matches:
             continue
         new_norm = normalize_fact_text(fact.fact_text)
-        allowed_ids = {m.unit_id for m in matches}
+        # Re-rank candidates so lexically overlapping existing facts surface first
+        # even when an English-centric embedding assigns uniformly high cosine to CJK.
+        ranked_matches = sorted(
+            matches,
+            key=lambda m: (char_bigram_jaccard(new_norm, normalize_fact_text(m.text)), m.similarity),
+            reverse=True,
+        )[:5]
+        allowed_ids = {m.unit_id for m in ranked_matches}
         allowed_ids_by_idx[idx] = allowed_ids
 
-        # Deterministic fast NOOP: identical or strictly subsumed by an existing memory
+        # Deterministic fast NOOP: exact, strict substring, or both very high cosine AND
+        # high character 2-gram overlap (never drop purely on anisotropic vector cosine).
         noop_hit = False
         supersede_hit: str | None = None
-        for m in matches:
+        for m in ranked_matches:
             old_norm = normalize_fact_text(m.text)
             if not old_norm:
                 continue
-            if new_norm == old_norm or (new_norm and new_norm in old_norm):
+            if new_norm == old_norm or (len(new_norm) >= 4 and new_norm in old_norm):
                 noop_hit = True
                 break
-            if m.similarity >= FAST_NOOP_SIM_THRESHOLD and len(new_norm) <= len(old_norm) + 4:
+            lex = char_bigram_jaccard(new_norm, old_norm)
+            if (
+                m.similarity >= FAST_NOOP_SIM_THRESHOLD
+                and lex >= FAST_NOOP_LEXICAL_THRESHOLD
+                and len(new_norm) <= len(old_norm) + 4
+            ):
                 noop_hit = True
                 break
-            if old_norm in new_norm and len(new_norm) > len(old_norm) and m.similarity >= FAST_SUPERSEDE_SIM_THRESHOLD:
+            if (
+                len(old_norm) >= 4
+                and old_norm in new_norm
+                and len(new_norm) > len(old_norm)
+                and m.similarity >= FAST_SUPERSEDE_SIM_THRESHOLD
+            ):
                 supersede_hit = m.unit_id
 
         if noop_hit:
@@ -409,7 +463,7 @@ async def apply_memory_aware_upsert(
                     "candidate": fact.fact_text,
                     "existing": [
                         {"id": m.unit_id, "text": m.text, "similarity": round(m.similarity, 3)}
-                        for m in matches
+                        for m in ranked_matches
                     ],
                 }
             )
