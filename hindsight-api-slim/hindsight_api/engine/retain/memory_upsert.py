@@ -58,10 +58,11 @@ _UPSERT_SYSTEM_PROMPT = """你是长期记忆库写入决策器，负责在写�
 
 决策规则：
 1. NOOP：已有记忆已经完整覆盖这条新事实（仅换了说法、是一次性过程复述、或信息比已有记忆更简略），直接丢弃不重复写入。
-2. ADD：这是与已有记忆**不同主题或不同维度**的新信息（例如“住址”与“通勤方式”、“家乡”与“饮食口味”、“上班时间”与“面包偏好”），即使主语都是“用户”也必须独立保留，绝不可误判为 NOOP 或覆盖。
-3. UPDATE：新事实与某条已有记忆说的是**同一主题/同一维度**，补充了更完整细节（例如已有“骑车上下班”，新增“骑车偏好避开车流人流的清静路线”），或明确更新/更正了旧状态（如搬家、换工作、计划调整、偏好反转）。
-   - 此时必须在 supersede_ids 中只填写被替代/合并的已有记忆 id（必须严格来自该候选的 existing 列表）；
-   - 在 merged_text 中写出合并更新后的单句干净中文事实（不要带 `| 时间：...` 等拼接后缀）。
+2. ADD：这是与已有记忆**不同主题或不同维度**的新信息（例如“住址”与“通勤方式”、“家乡”与“饮食口味”、“上班时间”与“买公路车计划”），即使主语都是“用户”也必须独立保留，绝不可误判为 NOOP 或覆盖。
+3. UPDATE：新事实与某条已有记忆说的是**同一主题/同一维度**，补充了更完整细节（例如已有“骑车上下班”，新增“骑迪卡侬折叠车通勤”），或明确更新/更正了旧状态（如搬家、换工作、计划调整、偏好反转）。
+   - 此时必须在 supersede_ids 中只填写被更新/合并的已有记忆 id（必须严格来自该候选的 existing 列表）；
+   - 在 merged_text 中写出合并更新后的单句干净中文事实（不要带 `| 时间：...` 等拼接后缀）；
+   - **严禁丢失旧记忆中未失效的信息**：如果被更新的旧记忆同时包含多个要点（例如“早上八点上班、下午五点下班”和“骑自行车通勤”），而新事实只细化了其中一点，merged_text 必须完整保留旧记忆中未变化的所有要点（例如“用户通常早上八点上班、下午五点下班，目前骑一辆迪卡侬折叠自行车通勤。”）。
 4. 每个 candidate index 必须恰好输出一条决策，不要编造不存在的 id，不要输出任何额外解释。"""
 
 
@@ -332,6 +333,115 @@ async def _judge_gray_zone_with_llm(
         return {}
 
 
+async def _apply_in_place_updates(
+    pool: Any,
+    bank_id: str,
+    updates: list[tuple[str, str, list[float], list[str]]],
+) -> tuple[set[str], int]:
+    """Update primary existing units in-place (preserving their original document_id)
+    and invalidate any extra merged-away units.
+
+    Updating in-place instead of invalidating + re-inserting under the current rolling
+    conversation window prevents later full-replace re-ingests of that window from
+    wiping merged details that originally came from an older document.
+
+    Args:
+        updates: List of `(primary_unit_id, new_text, new_embedding, extra_supersede_ids)`.
+
+    Returns:
+        `(updated_primary_ids, extra_invalidated_count)`.
+    """
+    if not pool or not bank_id or not updates:
+        return set(), 0
+
+    validated: list[tuple[uuid.UUID, str, str, list[uuid.UUID]]] = []
+    all_affected_ids: list[str] = []
+    for primary_id, new_text, new_emb, extra_ids in updates:
+        try:
+            p_uuid = uuid.UUID(primary_id)
+        except ValueError:
+            continue
+        extra_uuids: list[uuid.UUID] = []
+        for eid in extra_ids:
+            if eid == primary_id:
+                continue
+            try:
+                extra_uuids.append(uuid.UUID(eid))
+            except ValueError:
+                continue
+        vec_str = "[" + ",".join(f"{x:.6f}" for x in new_emb) + "]"
+        validated.append((p_uuid, new_text, vec_str, extra_uuids))
+        all_affected_ids.append(str(p_uuid))
+        all_affected_ids.extend(str(u) for u in extra_uuids)
+
+    if not validated:
+        return set(), 0
+
+    from ...config import get_config
+    from ..memories import get_memories
+    from ..schema import _is_oracle
+
+    sv_clause = ""
+    try:
+        if not _is_oracle():
+            from ..db.ops_postgresql import pg_search_vector_expr
+
+            sv_expr = pg_search_vector_expr(get_config(), text_col="$3", context_col="context")
+            if sv_expr:
+                sv_clause = f", search_vector = {sv_expr}"
+    except Exception:
+        sv_clause = ""
+
+    mu = fq_store_table("memory_units")
+    ops = getattr(pool, "ops", None)
+    store = get_memories()
+    updated_ids: set[str] = set()
+    extra_invalidated = 0
+
+    try:
+        async with acquire_with_retry(pool) as conn:
+            async with conn.transaction():
+                await fact_storage.delete_stale_observations_for_memories(
+                    conn, bank_id, list(dict.fromkeys(all_affected_ids)), ops=ops
+                )
+                for p_uuid, new_text, vec_str, extra_uuids in validated:
+                    res = await conn.execute(
+                        f"""
+                        UPDATE {mu}
+                        SET text = $3,
+                            embedding = $4::vector,
+                            consolidated_at = NULL,
+                            consolidation_failed_at = NULL,
+                            consolidation_outage_failures = NULL,
+                            consolidation_outage_at = NULL,
+                            updated_at = now(){sv_clause}
+                        WHERE id = $1 AND bank_id = $2
+                        """,
+                        str(p_uuid),
+                        bank_id,
+                        new_text,
+                        vec_str,
+                    )
+                    parts = str(res).split()
+                    affected = int(parts[-1]) if parts and parts[-1].isdigit() else 1
+                    if affected > 0:
+                        updated_ids.add(str(p_uuid))
+                        for e_uuid in extra_uuids:
+                            ok = await store.invalidate_memory(
+                                conn=conn,
+                                fq_table=fq_store_table,
+                                bank_id=bank_id,
+                                unit_id=str(e_uuid),
+                                reason="memory_upsert:superseded",
+                            )
+                            if ok:
+                                extra_invalidated += 1
+        return updated_ids, extra_invalidated
+    except Exception:
+        logger.warning("[MEMORY_UPSERT] in-place update failed — falling back to ADD", exc_info=True)
+        return set(), 0
+
+
 async def _invalidate_superseded_units(
     pool: Any,
     bank_id: str,
@@ -484,44 +594,94 @@ async def apply_memory_aware_upsert(
                     "merged_text": decision.get("merged_text", ""),
                 }
 
-    # Stage 3: Build final kept list, collect supersede IDs, re-embed any merged texts
+    # Stage 3: Execute cross-document UPDATEs in-place on their stable original units
+    # so subsequent full-replace re-ingests of the current rolling window cannot wipe
+    # merged details that originated in older documents. Fall back to normal ADD if
+    # the target row vanished concurrently or pool is unavailable.
+    in_place_plan: list[tuple[int, str, str, list[float], list[str], bool]] = []
+    claimed_primary_ids: set[str] = set()
+    reembed_plan_indices: list[int] = []
+    reembed_facts: list[ExtractedFact] = []
+
+    for idx, (fact, emb, act) in enumerate(zip(dedup_facts, dedup_embeddings, actions, strict=True)):
+        if act["action"] != "UPDATE" or not act["supersede_ids"]:
+            continue
+        primary_id = act["supersede_ids"][0]
+        if primary_id in claimed_primary_ids:
+            # Two facts targeting the same existing unit in one batch: let the second ADD safely
+            actions[idx] = {"action": "ADD", "supersede_ids": [], "merged_text": ""}
+            continue
+        claimed_primary_ids.add(primary_id)
+        merged_text = act.get("merged_text", "").strip()
+        text_changed = bool(merged_text and len(merged_text) >= 4 and merged_text != fact.fact_text)
+        final_text = merged_text if text_changed else fact.fact_text
+        extra_ids = [uid for uid in act["supersede_ids"][1:] if uid not in claimed_primary_ids]
+        plan_pos = len(in_place_plan)
+        in_place_plan.append((idx, primary_id, final_text, emb, extra_ids, text_changed))
+        if text_changed:
+            reembed_plan_indices.append(plan_pos)
+            # Shallow clone via fact mutation copy for date-augmented embedding
+            cloned = ExtractedFact(
+                fact_text=final_text,
+                fact_type=fact.fact_type,
+                entities=list(fact.entities),
+                occurred_start=fact.occurred_start,
+                occurred_end=fact.occurred_end,
+                where=fact.where,
+                mentioned_at=fact.mentioned_at,
+            )
+            reembed_facts.append(cloned)
+
+    if reembed_facts and embeddings_model is not None and format_date_fn is not None:
+        try:
+            aug = embedding_processing.augment_texts_with_dates(reembed_facts, format_date_fn)
+            new_embs = await embedding_processing.generate_embeddings_batch(embeddings_model, aug)
+            for plan_pos, new_emb in zip(reembed_plan_indices, new_embs, strict=True):
+                idx, primary_id, final_text, _old_emb, extra_ids, text_changed = in_place_plan[plan_pos]
+                in_place_plan[plan_pos] = (idx, primary_id, final_text, new_emb, extra_ids, text_changed)
+        except Exception:
+            logger.warning("[MEMORY_UPSERT] re-embedding merged facts failed — keeping original embeddings", exc_info=True)
+
+    updated_primary_ids: set[str] = set()
+    extra_invalidated = 0
+    if in_place_plan and pool and bank_id:
+        updated_primary_ids, extra_invalidated = await _apply_in_place_updates(
+            pool,
+            bank_id,
+            [(primary_id, final_text, new_emb, extra_ids) for _, primary_id, final_text, new_emb, extra_ids, _ in in_place_plan],
+        )
+
+    plan_by_idx = {item[0]: item for item in in_place_plan}
+
+    # Build final list of facts to INSERT under the current document
     final_facts: list[ExtractedFact] = []
     final_embeddings: list[list[float]] = []
     dedup_to_final: list[int | None] = [None] * len(dedup_facts)
-    supersede_ids: list[str] = []
-    reembed_positions: list[int] = []
     cross_dropped = 0
     merged_count = 0
+    superseded_count = extra_invalidated
 
     for idx, (fact, emb, act) in enumerate(zip(dedup_facts, dedup_embeddings, actions, strict=True)):
         if act["action"] == "NOOP":
             cross_dropped += 1
             continue
-        pos = len(final_facts)
-        if act["action"] == "UPDATE":
-            supersede_ids.extend(act["supersede_ids"])
-            merged_text = act.get("merged_text", "").strip()
-            if merged_text and len(merged_text) >= 4 and merged_text != fact.fact_text:
-                fact.fact_text = merged_text
-                reembed_positions.append(pos)
+        if idx in plan_by_idx:
+            _, primary_id, final_text, new_emb, _extra_ids, text_changed = plan_by_idx[idx]
+            if primary_id in updated_primary_ids:
+                # Handled safely in-place on its original document — do not duplicate under current window
+                superseded_count += 1
+                if text_changed:
+                    merged_count += 1
+                continue
+            # Fallback if target unit vanished concurrently: insert merged text normally
+            if text_changed:
+                fact.fact_text = final_text
                 merged_count += 1
+            emb = new_emb
+        pos = len(final_facts)
         final_facts.append(fact)
         final_embeddings.append(emb)
         dedup_to_final[idx] = pos
-
-    if reembed_positions and embeddings_model is not None and format_date_fn is not None:
-        try:
-            merged_facts = [final_facts[p] for p in reembed_positions]
-            aug = embedding_processing.augment_texts_with_dates(merged_facts, format_date_fn)
-            new_embs = await embedding_processing.generate_embeddings_batch(embeddings_model, aug)
-            for pos, new_emb in zip(reembed_positions, new_embs, strict=True):
-                final_embeddings[pos] = new_emb
-        except Exception:
-            logger.warning("[MEMORY_UPSERT] re-embedding merged facts failed — keeping original embeddings", exc_info=True)
-
-    superseded_count = 0
-    if supersede_ids and pool and bank_id:
-        superseded_count = await _invalidate_superseded_units(pool, bank_id, supersede_ids)
 
     # Compose original index -> final index mapping for causal relation remapping
     retained_map: list[int | None] = [
@@ -532,7 +692,8 @@ async def apply_memory_aware_upsert(
     if log_buffer is not None and (total_dropped or superseded_count or merged_count):
         log_buffer.append(
             f"  Memory upsert: kept={len(final_facts)}, dropped={total_dropped} "
-            f"(intra={intra_dropped}, cross={cross_dropped}), superseded={superseded_count}, merged={merged_count}"
+            f"(intra={intra_dropped}, cross={cross_dropped}), "
+            f"in_place_updated={len(updated_primary_ids)}, superseded={superseded_count}, merged={merged_count}"
         )
 
     return UpsertResult(

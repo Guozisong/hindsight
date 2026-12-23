@@ -245,15 +245,21 @@ class TestMemoryAwareUpsert:
             exclude_document_id="doc-current",
         )
 
-        # f_dup dropped (NOOP), f_refine merged + superseded old_commute_id, f_new kept (ADD)
+        # f_dup dropped (NOOP), f_refine updated old_commute_id IN-PLACE (not inserted under doc-current!),
+        # f_new kept (ADD) under doc-current
         assert res.dropped_count == 1
         assert res.superseded_count == 1
         assert res.merged_count == 1
         assert [f.fact_text for f in res.extracted_facts] == [
-            "用户通常骑自行车上下班，偏好避开车流和人流的清静路线。",
             "用户的家乡是四川巴中。",
         ]
-        assert res.retained_index_by_original == [None, 0, 1]
-        assert invalidated_calls == [("shanniu", old_commute_id, "memory_upsert:superseded")]
+        assert res.retained_index_by_original == [None, None, 0]
+        assert invalidated_calls == []
+        assert len(fake_conn.executed) == 1
+        sql, args = fake_conn.executed[0]
+        assert "UPDATE " in sql and "consolidated_at = NULL" in sql
+        assert args[0] == old_commute_id
+        assert args[1] == "shanniu"
+        assert args[2] == "用户通常骑自行车上下班，偏好避开车流和人流的清静路线。"
         assert normalize_fact_text("用户，喜欢：可乐！") == "用户喜欢可乐"
         assert cosine_similarity([1.0, 0.0], [1.0, 0.0]) == pytest.approx(1.0)
