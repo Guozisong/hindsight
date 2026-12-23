@@ -423,12 +423,28 @@ class LocalSTEmbeddings(Embeddings):
                 transformers_logger.setLevel(logging.ERROR)
 
                 try:
+                    model_kwargs: dict[str, Any] = {"low_cpu_mem_usage": False}
+                    config_kwargs: dict[str, Any] | None = None
+                    if device == "cpu":
+                        # Models published in bfloat16 (e.g. google/embeddinggemma-2) run ~10x slower
+                        # in emulated bfloat16 on CPU without AVX-512/AMX BF16 kernels; force float32.
+                        import torch
+
+                        model_kwargs["dtype"] = torch.float32
+                    if "embeddinggemma-2" in self.model_name.lower():
+                        # Hindsight only embeds text; skip unused audio/vision towers (~473M params, ~2.5 GB RAM).
+                        config_kwargs = {"vision_config": None, "audio_config": None}
                     self._model = SentenceTransformer(
                         self.model_name,
                         device=device,
-                        model_kwargs={"low_cpu_mem_usage": False},
+                        model_kwargs=model_kwargs,
+                        config_kwargs=config_kwargs,
                         trust_remote_code=self.trust_remote_code,
                     )
+                    if "embeddinggemma-2" in self.model_name.lower():
+                        current_max = getattr(self._model, "max_seq_length", None)
+                        if not isinstance(current_max, int) or current_max > 2048:
+                            self._model.max_seq_length = 2048
                 finally:
                     # Restore original logging level
                     transformers_logger.setLevel(original_level)
@@ -512,7 +528,10 @@ class LocalSTEmbeddings(Embeddings):
                 encode = self._model.encode_document
             else:
                 encode = self._model.encode
-            embeddings = encode(texts, convert_to_numpy=True, show_progress_bar=False)
+            encode_kwargs: dict[str, Any] = {"convert_to_numpy": True, "show_progress_bar": False}
+            if self._device_type == "cpu" and "embeddinggemma-2" in self.model_name.lower():
+                encode_kwargs["batch_size"] = 8
+            embeddings = encode(texts, **encode_kwargs)
             return [emb.tolist() for emb in embeddings]
         finally:
             # Only reclaim the GPU allocator pool here, and only when actually on a

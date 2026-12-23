@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # Fast local overlay image for deploying Hindsight API extraction & memory-upsert optimizations.
 # Reuses pre-built dependencies, embedded PostgreSQL, local ML models, and Control Plane
 # from the official base image while overlaying locally modified Python modules.
@@ -5,7 +6,57 @@ ARG BASE_IMAGE=images.hindsight.ai/hindsight:1.3.2
 FROM ${BASE_IMAGE}
 
 ENV HINDSIGHT_API_RETAIN_MEMORY_UPSERT=true \
-    HINDSIGHT_API_RETAIN_COMPANION_GATE=true
+    HINDSIGHT_API_RETAIN_COMPANION_GATE=true \
+    HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL=google/embeddinggemma-2
+
+# Patch LocalSTEmbeddings in-place on the base image:
+# 1. Force float32 on CPU for bfloat16 checkpoints like google/embeddinggemma-2 (~11x faster).
+# 2. Skip unused audio/vision towers on embeddinggemma-2 (~2.5 GB RAM saved, identical text vectors)
+#    and cap max_seq_length=2048 + CPU batch_size=8 to keep activation peak bounded.
+RUN python3 - <<'PY'
+from pathlib import Path
+
+p = Path("/app/api/hindsight_api/engine/embeddings.py")
+s = p.read_text()
+
+old_init = '''                    self._model = SentenceTransformer(
+                        self.model_name,
+                        device=device,
+                        model_kwargs={"low_cpu_mem_usage": False},
+                        trust_remote_code=self.trust_remote_code,
+                    )'''
+
+new_init = '''                    model_kwargs = {"low_cpu_mem_usage": False}
+                    config_kwargs = None
+                    if device == "cpu":
+                        import torch
+                        model_kwargs["dtype"] = torch.float32
+                    if "embeddinggemma-2" in self.model_name.lower():
+                        config_kwargs = {"vision_config": None, "audio_config": None}
+                    self._model = SentenceTransformer(
+                        self.model_name,
+                        device=device,
+                        model_kwargs=model_kwargs,
+                        config_kwargs=config_kwargs,
+                        trust_remote_code=self.trust_remote_code,
+                    )
+                    if "embeddinggemma-2" in self.model_name.lower():
+                        current_max = getattr(self._model, "max_seq_length", None)
+                        if not isinstance(current_max, int) or current_max > 2048:
+                            self._model.max_seq_length = 2048'''
+
+old_enc = "embeddings = encode(texts, convert_to_numpy=True, show_progress_bar=False)"
+new_enc = (
+    'encode_kwargs = {"convert_to_numpy": True, "show_progress_bar": False}\n'
+    '            if self._device_type == "cpu" and "embeddinggemma-2" in self.model_name.lower():\n'
+    '                encode_kwargs["batch_size"] = 8\n'
+    "            embeddings = encode(texts, **encode_kwargs)"
+)
+
+assert old_init in s, "init target not found"
+assert old_enc in s, "enc target not found"
+p.write_text(s.replace(old_init, new_init, 1).replace(old_enc, new_enc, 1))
+PY
 
 COPY --chown=hindsight:hindsight \
     hindsight-api-slim/hindsight_api/engine/retain/fact_extraction.py \
