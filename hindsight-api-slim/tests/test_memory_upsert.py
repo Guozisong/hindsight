@@ -14,11 +14,13 @@ from hindsight_api.engine.retain.fact_extraction import (
     _is_companion_custom_mode,
 )
 from hindsight_api.engine.retain.memory_upsert import (
+    ExistingMemoryMatch,
     apply_memory_aware_upsert,
     char_bigram_jaccard,
     cosine_similarity,
     deduplicate_intra_batch,
     normalize_fact_text,
+    select_upsert_candidates,
 )
 from hindsight_api.engine.retain.types import ExtractedFact
 
@@ -258,8 +260,132 @@ class TestMemoryAwareUpsert:
         assert len(fake_conn.executed) == 1
         sql, args = fake_conn.executed[0]
         assert "UPDATE " in sql and "consolidated_at = NULL" in sql
+        assert "mentioned_at = now()" in sql and "event_date = now()" in sql
         assert args[0] == old_commute_id
         assert args[1] == "shanniu"
         assert args[2] == "用户通常骑自行车上下班，偏好避开车流和人流的清静路线。"
         assert normalize_fact_text("用户，喜欢：可乐！") == "用户喜欢可乐"
         assert cosine_similarity([1.0, 0.0], [1.0, 0.0]) == pytest.approx(1.0)
+
+    def test_select_upsert_candidates_keeps_high_cosine_low_lexical_same_domain(self):
+        # High-cosine same-domain Chinese facts ("上班时间" vs "午休时间") have 0 bigram
+        # overlap; semantic Top-K must keep them ahead of unrelated lexical collisions.
+        lunch_norm = normalize_fact_text("用户所在公司的作息规定中午11点半至下午1点为午休时间。")
+        matches = [
+            ExistingMemoryMatch("id-work", "用户通常早上八点上班、下午五点下班。", 0.882),
+            ExistingMemoryMatch("id-commute", "用户平时骑折叠车通勤。", 0.810),
+            ExistingMemoryMatch("id-noise-1", "用户所在公司的食堂菜品丰富。", 0.720),
+            ExistingMemoryMatch("id-noise-2", "用户所在城市的公园很多。", 0.715),
+            ExistingMemoryMatch("id-noise-3", "用户所在小区的物业不错。", 0.712),
+            ExistingMemoryMatch("id-noise-4", "用户所在团队正在做重构。", 0.710),
+            ExistingMemoryMatch("id-noise-5", "用户所在部门每周五开会。", 0.708),
+            ExistingMemoryMatch("id-noise-6", "用户所在行业变化很快。", 0.705),
+        ]
+        selected = select_upsert_candidates(lunch_norm, matches)
+        selected_ids = [m.unit_id for m in selected]
+        assert selected_ids[0] == "id-work"
+        assert "id-commute" in selected_ids
+        assert len(selected_ids) <= 10
+
+    @pytest.mark.asyncio
+    async def test_multi_record_same_domain_consolidation_updates_primary_and_invalidates_conflict(self, monkeypatch):
+        bike_id = str(uuid.uuid4())
+        transit_id = str(uuid.uuid4())
+
+        class FakeConn:
+            def __init__(self):
+                self.executed = []
+
+            def transaction(self):
+                class _Tx:
+                    async def __aenter__(self_inner):
+                        return None
+
+                    async def __aexit__(self_inner, *args):
+                        return False
+
+                return _Tx()
+
+            async def fetch(self, sql, *args):
+                return [
+                    {
+                        "id": uuid.UUID(bike_id),
+                        "text": "用户目前使用迪卡侬折叠车通勤，并计划再购买一辆公路车。",
+                        "similarity": 0.87,
+                    },
+                    {
+                        "id": uuid.UUID(transit_id),
+                        "text": "用户回家时偏好乘坐公共交通，并在步行距离与避开拥挤站点之间取得平衡。",
+                        "similarity": 0.85,
+                    },
+                ]
+
+            async def execute(self, sql, *args):
+                self.executed.append((sql, args))
+                return "UPDATE 1"
+
+        fake_conn = FakeConn()
+
+        class FakePool:
+            ops = None
+
+            async def acquire(self):
+                return fake_conn
+
+            async def release(self, conn):
+                return None
+
+        from hindsight_api.engine import memories as memories_mod
+        from hindsight_api.engine.retain import fact_storage, memory_upsert
+
+        invalidated_calls: list[tuple[str, str, str | None]] = []
+        pruned_obs_ids: list[list[str]] = []
+
+        class FakeStore:
+            async def invalidate_memory(self, *, conn, fq_table, bank_id, unit_id, reason):
+                invalidated_calls.append((bank_id, unit_id, reason))
+                return True
+
+        async def fake_prune(conn, bank_id, unit_ids, ops=None):
+            pruned_obs_ids.append(list(unit_ids))
+            return len(unit_ids)
+
+        monkeypatch.setattr(memories_mod, "get_memories", lambda: FakeStore())
+        monkeypatch.setattr(fact_storage, "delete_stale_observations_for_memories", fake_prune)
+        monkeypatch.setattr(
+            memory_upsert.embedding_processing,
+            "generate_embeddings_batch",
+            AsyncMock(return_value=[[0.0, 0.99, 0.14]]),
+        )
+
+        class FakeLLM:
+            async def call(self, **kwargs):
+                return SimpleNamespace(
+                    content=(
+                        '{"decisions":[{"index":0,"action":"UPDATE",'
+                        f'"supersede_ids":["{bike_id}","{transit_id}"],'
+                        '"merged_text":"用户目前使用迪卡侬折叠车通勤，通常在不下雨时骑车、下雨时改乘地铁或公交车，并计划再购买一辆公路车。"}]}'
+                    )
+                )
+
+        f_habit = ExtractedFact(fact_text="用户通常在不下雨时骑车通勤，下雨时改乘地铁或公交车。", fact_type="world")
+        res = await apply_memory_aware_upsert(
+            [f_habit],
+            [[0.0, 1.0, 0.0]],
+            pool=FakePool(),
+            bank_id="shanniu",
+            llm_config=FakeLLM(),
+            embeddings_model=object(),
+            format_date_fn=lambda dt: "December 2026",
+            exclude_document_id="doc-w3",
+        )
+
+        # Primary updated in-place with refreshed timestamps; conflicting sibling invalidated; zero new insert
+        assert res.extracted_facts == []
+        assert res.superseded_count == 2
+        assert res.merged_count == 1
+        assert invalidated_calls == [("shanniu", transit_id, "memory_upsert:superseded")]
+        assert pruned_obs_ids == [[bike_id, transit_id]]
+        sql, args = fake_conn.executed[0]
+        assert "mentioned_at = now()" in sql and "event_date = now()" in sql
+        assert args[0] == bike_id

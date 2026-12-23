@@ -48,21 +48,27 @@ _SELF_SUBJECT_PREFIX_RE = re.compile(r"^(?:用户的|用户|theuser|user)")
 
 INTRA_BATCH_SIM_THRESHOLD = 0.90
 INTRA_BATCH_LEXICAL_THRESHOLD = 0.65
-VECTOR_CANDIDATE_THRESHOLD = 0.78
+VECTOR_CANDIDATE_THRESHOLD = 0.70
 FAST_NOOP_SIM_THRESHOLD = 0.94
 FAST_NOOP_LEXICAL_THRESHOLD = 0.72
 FAST_SUPERSEDE_SIM_THRESHOLD = 0.85
 
-_UPSERT_SYSTEM_PROMPT = """你是长期记忆库写入决策器，负责在写入新事实前对照已有记忆去重与演进。
+_UPSERT_SYSTEM_PROMPT = """你是长期记忆库写入决策器，负责在写入新事实前对照已有记忆去重、演进与同主题归并，确保同一生活主题在长期记忆库中只保留 1 条最新、完整、无矛盾的主干陈述。
 严格输出合法 JSON 对象：{"decisions":[{"index":0,"action":"ADD|NOOP|UPDATE","supersede_ids":[],"merged_text":""}]}。
 
 决策规则：
 1. NOOP：已有记忆已经完整覆盖这条新事实（仅换了说法、是一次性过程复述、或信息比已有记忆更简略），直接丢弃不重复写入。
-2. ADD：这是与已有记忆**不同主题或不同维度**的新信息（例如“住址”与“通勤方式”、“家乡”与“饮食口味”、“上班时间”与“买公路车计划”），即使主语都是“用户”也必须独立保留，绝不可误判为 NOOP 或覆盖。
-3. UPDATE：新事实与某条已有记忆说的是**同一主题/同一维度**，补充了更完整细节（例如已有“骑车上下班”，新增“骑迪卡侬折叠车通勤”），或明确更新/更正了旧状态（如搬家、换工作、计划调整、偏好反转）。
-   - 此时必须在 supersede_ids 中只填写被更新/合并的已有记忆 id（必须严格来自该候选的 existing 列表）；
-   - 在 merged_text 中写出合并更新后的单句干净中文事实（不要带 `| 时间：...` 等拼接后缀）；
-   - **严禁丢失旧记忆中未失效的信息**：如果被更新的旧记忆同时包含多个要点（例如“早上八点上班、下午五点下班”和“骑自行车通勤”），而新事实只细化了其中一点，merged_text 必须完整保留旧记忆中未变化的所有要点（例如“用户通常早上八点上班、下午五点下班，目前骑一辆迪卡侬折叠自行车通勤。”）。
+2. ADD：仅当新事实与 existing 中所有记忆都属于**完全不同的生活主题域**（例如“住址”与“通勤出行”、“家乡”与“饮食口味”、“上班作息”与“饮食偏好”）时才独立新增；即使主语都是“用户”也绝不可跨主题乱合并。
+3. UPDATE（同主题唯一主干归并 / 细节补充 / 冲突淘汰 —— 优先级高于 ADD）：
+   - 只要新事实与 existing 中的 **1 条或多条**已有记忆属于**同一生活主题域**，**严禁再 ADD 第二条**，必须选择 UPDATE 将它们融合成唯一 1 条完整陈述！
+   - 常见必须归并的同一生活主题域：
+     * 【通勤与出行】：骑车通勤、下雨坐地铁/公交、买车计划、乘车/选路偏好 → 必须统一合并为 1 条通勤出行记忆，绝不拆成“骑折叠车通勤”和“回家坐公共交通”两条；
+     * 【工作与日常作息】：上下班时间、午休时间、睡眠规律 → 必须统一合并为 1 条作息记忆；
+     * 【居住地 / 工作单位与职业 / 家乡背景 / 同一品类饮食口味】：各自只保留 1 条最新完整事实。
+   - **多条归并与冲突修正**：若 existing 中已存在多条同主题记录，或某条旧记录与新事实存在矛盾/以偏概全（例如旧记忆笼统写“回家偏好坐公共交通”，新事实明确说“不下雨骑车、下雨才坐地铁公交”），**必须把所有相关/重叠/矛盾的已有记忆 id 全部填入 supersede_ids**（主记录放第 1 位，其余被并入或淘汰的旧记录 id 放后面）！
+   - `supersede_ids` 中的每个 id 必须严格来自该候选的 existing 列表；
+   - `merged_text` 写出融合修正后的单句干净中文事实（不要带 `| 时间：...` 或 `(2026-...)` 括号拼接后缀）；
+   - **保留未失效要点，消除过期矛盾**：旧记忆中仍然成立的要点（如“使用迪卡侬折叠车”“计划买公路车”）必须完整保留；已被新事实推翻或笼统失真的旧说法必须修正掉，不能自相矛盾地并列写入。
 4. 每个 candidate index 必须恰好输出一条决策，不要编造不存在的 id，不要输出任何额外解释。"""
 
 
@@ -196,6 +202,59 @@ def deduplicate_intra_batch(
     return kept_facts, kept_embeddings, index_map
 
 
+def select_upsert_candidates(
+    new_norm: str,
+    matches: list[ExistingMemoryMatch],
+    *,
+    semantic_top: int = 6,
+    lexical_top: int = 4,
+    max_total: int = 10,
+) -> list[ExistingMemoryMatch]:
+    """Select upsert comparison candidates by combining semantic Top-K and lexical Top-K.
+
+    Pure lexical sorting can push high-cosine same-domain Chinese facts (e.g.
+    "上班时间" vs "午休时间" or "折叠车通勤" vs "下雨坐地铁公交", which share few
+    character 2-grams) out of the LLM window. Taking the union of semantic Top-6
+    and positive-overlap lexical Top-4 keeps both strong multilingual vector hits
+    and exact-wording matches in view.
+    """
+    if not matches:
+        return []
+
+    by_semantic = sorted(matches, key=lambda m: m.similarity, reverse=True)
+    selected: list[ExistingMemoryMatch] = []
+    seen_ids: set[str] = set()
+
+    for m in by_semantic[:semantic_top]:
+        if m.unit_id not in seen_ids:
+            selected.append(m)
+            seen_ids.add(m.unit_id)
+
+    scored_lexical: list[tuple[float, float, ExistingMemoryMatch]] = []
+    for m in matches:
+        if m.unit_id in seen_ids:
+            continue
+        lex = char_bigram_jaccard(new_norm, normalize_fact_text(m.text))
+        if lex > 0.0:
+            scored_lexical.append((lex, m.similarity, m))
+    scored_lexical.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    for _lex, _sim, m in scored_lexical[:lexical_top]:
+        if len(selected) >= max_total:
+            break
+        selected.append(m)
+        seen_ids.add(m.unit_id)
+
+    for m in by_semantic[semantic_top:]:
+        if len(selected) >= max_total:
+            break
+        if m.unit_id not in seen_ids:
+            selected.append(m)
+            seen_ids.add(m.unit_id)
+
+    return selected[:max_total]
+
+
 async def _query_similar_existing(
     pool: Any,
     bank_id: str,
@@ -203,7 +262,7 @@ async def _query_similar_existing(
     *,
     exclude_document_id: str | None = None,
     min_similarity: float = VECTOR_CANDIDATE_THRESHOLD,
-    limit: int = 8,
+    limit: int = 12,
 ) -> list[list[ExistingMemoryMatch]]:
     """Find top-K valid existing memories in `bank_id` for each candidate embedding."""
     if not pool or not bank_id or not embeddings:
@@ -410,6 +469,8 @@ async def _apply_in_place_updates(
                         UPDATE {mu}
                         SET text = $3,
                             embedding = $4::vector,
+                            event_date = now(),
+                            mentioned_at = now(),
                             consolidated_at = NULL,
                             consolidation_failed_at = NULL,
                             consolidation_outage_failures = NULL,
@@ -525,13 +586,7 @@ async def apply_memory_aware_upsert(
         if not matches:
             continue
         new_norm = normalize_fact_text(fact.fact_text)
-        # Re-rank candidates so lexically overlapping existing facts surface first
-        # even when an English-centric embedding assigns uniformly high cosine to CJK.
-        ranked_matches = sorted(
-            matches,
-            key=lambda m: (char_bigram_jaccard(new_norm, normalize_fact_text(m.text)), m.similarity),
-            reverse=True,
-        )[:5]
+        ranked_matches = select_upsert_candidates(new_norm, matches)
         allowed_ids = {m.unit_id for m in ranked_matches}
         allowed_ids_by_idx[idx] = allowed_ids
 
@@ -616,6 +671,7 @@ async def apply_memory_aware_upsert(
         text_changed = bool(merged_text and len(merged_text) >= 4 and merged_text != fact.fact_text)
         final_text = merged_text if text_changed else fact.fact_text
         extra_ids = [uid for uid in act["supersede_ids"][1:] if uid not in claimed_primary_ids]
+        claimed_primary_ids.update(extra_ids)
         plan_pos = len(in_place_plan)
         in_place_plan.append((idx, primary_id, final_text, emb, extra_ids, text_changed))
         if text_changed:
