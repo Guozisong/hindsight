@@ -1743,6 +1743,38 @@ CUSTOM_FACT_EXTRACTION_PROMPT = _BASE_FACT_EXTRACTION_PROMPT.format(
     examples="",  # No examples for custom mode
 )
 
+# Companion-mode custom prompt: puts the bank's custom rules in full authority
+# without injecting conflicting English "Assistant said..." / fact_type="assistant"
+# instructions that contradict user-only companion memory policies.
+COMPANION_CUSTOM_FACT_EXTRACTION_PROMPT = (
+    """Read the ENTIRE passage first to understand the speaker's real pragmatic intent, resolving any typo corrections, jokes, hypotheticals, or pure Q&A before deciding whether anything should be stored.
+Returning an empty list `{{"facts": []}}` is normal and strongly preferred whenever no durable personal fact about the user exists.
+
+{language_section}{retain_mission_section}{custom_instructions}
+
+══════════════════════════════════════════════════════════════════════════
+SCHEMA & FIELD FORMAT
+══════════════════════════════════════════════════════════════════════════
+
+1. "what": One concise, clean sentence in the input language (follow the custom instructions above; do not append `| When/Where` suffixes if forbidden).
+2. "when": Absolute temporal info ONLY if explicitly meaningful, else "N/A".
+3. "where": Location ONLY if relevant, else "N/A".
+4. "who": People involved if relevant, else "N/A".
+5. "why": Significance ONLY if essential, else "N/A".
+
+fact_kind:
+- "event": Specific datable occurrence (set occurred_start/end)
+- "conversation": Ongoing state, preference, trait, or long-term plan (occurred_start/end stay null)
+
+fact_type:
+- Follow the custom instructions above (default "world" for user personal facts).
+
+TEMPORAL HANDLING:
+- Use "Event Date" as reference to resolve relative dates ("yesterday", "昨天", etc.) into absolute ISO dates for events.
+- For ongoing states/preferences ("conversation"), leave occurred_start and occurred_end null."""
+    + _ENTITIES_SECTION
+)
+
 # Verbatim mode: preserve the original text exactly, but still extract metadata
 _VERBATIM_GUIDELINES = """══════════════════════════════════════════════════════════════════════════
 VERBATIM MODE — Extract metadata only
@@ -2182,7 +2214,11 @@ def _build_extraction_prompt_and_schema(config) -> ExtractionPrompt:
     # all four can be filled by one call.
     custom_instructions = ""
     if _uses_custom_instructions(config):
-        base_prompt = CUSTOM_FACT_EXTRACTION_PROMPT
+        base_prompt = (
+            COMPANION_CUSTOM_FACT_EXTRACTION_PROMPT
+            if _is_companion_custom_mode(config)
+            else CUSTOM_FACT_EXTRACTION_PROMPT
+        )
         custom_instructions = escape_for_prompt(config.retain_custom_instructions)
     elif extraction_mode == "verbose":
         base_prompt = VERBOSE_FACT_EXTRACTION_PROMPT

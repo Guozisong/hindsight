@@ -29,18 +29,18 @@ from hindsight_api.engine.retain.fact_extraction import (
 
 
 def _make_config(**overrides):
-    return dataclasses.replace(
-        _get_raw_config(),
-        retain_extraction_mode="concise",
-        retain_extract_causal_links=False,
-        retain_llm_max_retries=1,
-        llm_max_retries=1,
-        llm_initial_backoff=0.0,
-        llm_max_backoff=0.0,
-        llm_temperature_retain=0.1,
-        llm_strict_schema_retain=False,
-        **overrides,
-    )
+    defaults = {
+        "retain_extraction_mode": "concise",
+        "retain_extract_causal_links": False,
+        "retain_llm_max_retries": 1,
+        "llm_max_retries": 1,
+        "llm_initial_backoff": 0.0,
+        "llm_max_backoff": 0.0,
+        "llm_temperature_retain": 0.1,
+        "llm_strict_schema_retain": False,
+    }
+    defaults.update(overrides)
+    return dataclasses.replace(_get_raw_config(), **defaults)
 
 
 def _make_llm(mock_response):
@@ -208,3 +208,17 @@ class TestPromptAndChunkExtraction:
         assert facts[1].occurred_start == "2026-12-17T00:00:00+00:00"
         assert facts[1].occurred_end == "2026-12-17T00:00:00+00:00"
         assert facts[1].entities == ["用户", "跑步"]
+
+    def test_companion_custom_prompt_drops_conflicting_assistant_source_rules_and_keeps_json_examples(self):
+        cfg = _make_config(
+            retain_extraction_mode="custom",
+            retain_custom_instructions=(
+                '你是私人长期记忆语义筛选器。严禁抽取傻妞说的话。'
+                '若无长期事实，返回 {"facts": []}。'
+            ),
+        )
+        prompt = _build_extraction_prompt_and_schema(cfg).system_prompt
+        assert "SOURCE — WHO SAID IT" not in prompt
+        assert "Assistant said the staging server runs Ubuntu 22.04" not in prompt
+        assert "Returning an empty list" in prompt
+        assert '{"facts": []}' in prompt
