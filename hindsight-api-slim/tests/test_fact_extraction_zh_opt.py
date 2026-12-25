@@ -221,4 +221,5 @@ class TestPromptAndChunkExtraction:
         assert "SOURCE — WHO SAID IT" not in prompt
         assert "Assistant said the staging server runs Ubuntu 22.04" not in prompt
         assert "Returning an empty list" in prompt
+        assert "aim for 15-45 CJK characters" in prompt
         assert '{"facts": []}' in prompt

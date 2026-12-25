@@ -1756,11 +1756,11 @@ Returning an empty list `{{"facts": []}}` is normal and strongly preferred whene
 SCHEMA & FIELD FORMAT
 ══════════════════════════════════════════════════════════════════════════
 
-1. "what": One concise, clean sentence in the input language (follow the custom instructions above; do not append `| When/Where` suffixes if forbidden).
-2. "when": Absolute temporal info ONLY if explicitly meaningful, else "N/A".
-3. "where": Location ONLY if relevant, else "N/A".
-4. "who": People involved if relevant, else "N/A".
-5. "why": Significance ONLY if essential, else "N/A".
+1. "what": One concise, clean sentence in the input language (aim for 15-45 CJK characters; omit filler report-speech like "用户表示/提到" or "User said"; preserve tense, conditions, and key entities; do not append `| When/Where` suffixes).
+2. "when": Absolute temporal info ONLY for specific dated events ("event"); otherwise "N/A".
+3. "where": Location ONLY if essential and not already in "what"; otherwise "N/A".
+4. "who": People involved ONLY if relevant; otherwise "N/A".
+5. "why": Leave as "N/A" for ongoing preferences/states unless a causal reason is genuinely critical (never pad or repeat "what").
 
 fact_kind:
 - "event": Specific datable occurrence (set occurred_start/end)
